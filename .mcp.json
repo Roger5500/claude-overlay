@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "code-review-graph": {
+      "type": "stdio",
+      "command": "/home/roger/.local/share/pipx/venvs/code-review-graph/bin/python",
+      "args": ["-m", "code_review_graph", "serve"],
+      "cwd": "/home/roger/Documentos/aplicacao_claude/claude-overlay"
+    }
+  }
+}
