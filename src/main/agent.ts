@@ -3,18 +3,22 @@ import { homedir } from 'node:os'
 import { query } from '@anthropic-ai/claude-agent-sdk'
 import type {
   PermissionResult,
+  PreToolUseHookInput,
   Query,
   SDKMessage,
   SDKUserMessage
 } from '@anthropic-ai/claude-agent-sdk'
-import type {
-  AgentEvent,
-  CapturedImage,
-  ChatMessage,
-  PermissionRequest,
-  ToolCall
-} from '../shared/ipc.js'
+import type { AgentEvent, CapturedImage, ChatMessage, ToolCall } from '../shared/ipc.js'
+import { checkAction } from './guard.js'
 import { overlayTools } from './tools.js'
+
+/**
+ * Modelo do chat. Sonnet: rapido e bom em tudo.
+ *
+ * Antes nenhum `model` era passado e a sessao caia no default da CLI, que pode
+ * mudar sem aviso. `OVERLAY_MODEL` existe para testar outro sem editar codigo.
+ */
+const CHAT_MODEL = process.env['OVERLAY_MODEL'] || 'claude-sonnet-5'
 
 /** Erros do SDK que significam "sem credencial utilizavel". */
 const AUTH_ERRORS = new Set(['authentication_failed', 'oauth_org_not_allowed'])
@@ -115,7 +119,7 @@ export class AgentSession {
 
   constructor(
     private emit: EmitFn,
-    private options: { cwd?: string; model?: string | null } = {}
+    private options: { cwd?: string; model?: string | null; rules?: () => string } = {}
   ) {}
 
   getHistory(): ChatMessage[] {
@@ -197,6 +201,11 @@ export class AgentSession {
   private ensureStarted(): void {
     if (this.active) return
 
+    // Lido a cada query nova (e nao uma vez so na construcao) para que editar
+    // o REGRAS.md e clicar em "Nova conversa" recarregue as regras sem
+    // reiniciar o app.
+    const rules = this.options.rules?.() ?? ''
+
     this.active = query({
       prompt: this.queue,
       options: {
@@ -211,18 +220,47 @@ export class AgentSession {
           preset: 'claude_code',
           append:
             'Voce e o Claude Overlay: um mascote que vive na tela do usuario e pode observar a ' +
-            'janela ativa dele. Responda sempre em portugues do Brasil, de forma direta e curta — ' +
-            'suas respostas aparecem num painel estreito. Nunca use Bash com `sleep` para esperar ' +
-            'algo acontecer na tela do usuario; a observacao roda sozinha em segundo plano.'
+            'janela ativa dele.' +
+            (rules ? `\n\n${rules}` : '')
         },
-        ...(this.options.model ? { model: this.options.model } : {}),
+        model: this.options.model ?? CHAT_MODEL,
         // Ferramentas do proprio overlay: e por elas que "veja esse fluxo"
         // funciona so falando, sem botao (ver main/tools.ts).
         mcpServers: { overlay: overlayTools },
         // ATENCAO: nao usar `allowedTools` com nomes simples aqui. Entradas
-        // simples auto-aprovam a ferramenta inteira e curto-circuitam o
-        // canUseTool, deixando o gate de permissao sem efeito.
-        canUseTool: (toolName, input, opts) => this.requestPermission(toolName, input, opts)
+        // simples auto-aprovam a ferramenta inteira e curto-circuitam o gate
+        // abaixo, deixando a trava sem efeito.
+        //
+        // O gate e um hook `PreToolUse`, e nao `canUseTool`, por duas razoes:
+        //
+        // 1. Ele decide sozinho, sem card de Permitir/Negar — que era o
+        //    atrito que este app queria remover.
+        // 2. Hooks resolvem *antes* do canUseTool e antes das regras de
+        //    permissao da maquina. Uma trava montada sobre canUseTool teria um
+        //    furo real: ferramenta auto-aprovada em `~/.claude/settings.json`
+        //    nunca chega la. Sobre o hook, chega.
+        //
+        // `permissionMode: 'bypassPermissions'` faria o item 1 e perderia o 2:
+        // desliga tudo e nao sobra onde aplicar a deny-list.
+        hooks: {
+          PreToolUse: [
+            {
+              hooks: [
+                async (input) => {
+                  const { tool_name, tool_input } = input as PreToolUseHookInput
+                  const verdict = checkAction(tool_name, tool_input)
+                  return {
+                    hookSpecificOutput: {
+                      hookEventName: 'PreToolUse',
+                      permissionDecision: verdict.ok ? 'allow' : 'deny',
+                      ...(verdict.ok ? {} : { permissionDecisionReason: verdict.reason })
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
       }
     })
 
@@ -233,37 +271,16 @@ export class AgentSession {
   // Permissao
   // -------------------------------------------------------------------------
 
-  private requestPermission(
-    toolName: string,
-    input: Record<string, unknown>,
-    opts: { signal: AbortSignal; title?: string; displayName?: string; description?: string }
-  ): Promise<PermissionResult> {
-    const id = randomUUID()
-    const request: PermissionRequest = {
-      id,
-      toolName,
-      // `title` costuma vir indefinido; por isso o fallback montado aqui.
-      title: opts.title ?? `Claude quer usar ${opts.displayName ?? toolName}`,
-      summary: summarizeTool(toolName, input),
-      ...(opts.description ? { description: opts.description } : {})
-    }
-
-    return new Promise<PermissionResult>((resolve) => {
-      const settle = (result: PermissionResult): void => {
-        if (!this.pending.delete(id)) return
-        resolve(result)
-      }
-      this.pending.set(id, settle)
-
-      // Se o turno for cancelado, o SDK aborta o pedido: nao deixar preso.
-      opts.signal.addEventListener('abort', () =>
-        settle({ behavior: 'deny', message: 'Cancelado pelo usuario.' })
-      )
-
-      this.emit({ type: 'permission-request', request })
-    })
-  }
-
+  /**
+   * O caminho de permissao interativa esta **dormente**, nao removido.
+   *
+   * Nada emite `permission-request` hoje: o hook `PreToolUse` decide sozinho.
+   * O que sobrou aqui (o mapa `pending`, este metodo, o card no ChatPanel e o
+   * canal de IPC) e o caminho de volta caso um dia se queira uma faixa
+   * intermediaria: o hook devolve `'ask'` em vez de `'allow'`, um
+   * `canUseTool` volta a preencher `pending`, e a UI funciona de novo sem
+   * nada de novo ser escrito.
+   */
   resolvePermission(id: string, allow: boolean): void {
     const settle = this.pending.get(id)
     if (!settle) return

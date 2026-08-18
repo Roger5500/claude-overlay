@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { app, ipcMain } from 'electron'
 import { Channels, type AgentEvent } from '../shared/ipc.js'
 import { AgentSession } from './agent.js'
@@ -8,6 +10,26 @@ import { captureActiveWindow } from './vision.js'
 import { dragEnd, dragMove, dragStart, getWindow, setPanelOpen } from './window.js'
 
 let session: AgentSession | null = null
+
+/**
+ * Le o contrato de comportamento que vai para o prompt do agente.
+ *
+ * `app.getAppPath()` e a raiz do projeto tanto em `npm run dev` quanto no
+ * build — e o mesmo mecanismo que o autostart usa para se localizar. Fica
+ * aqui, e nao em `agent.ts`, porque aquele arquivo nao importa `electron` de
+ * proposito.
+ *
+ * Arquivo ausente ou ilegivel nao derruba o app: o agente sobe sem as regras
+ * extras. A trava dura de `guard.ts` continua valendo de qualquer jeito.
+ */
+function loadRules(): string {
+  try {
+    return readFileSync(join(app.getAppPath(), 'REGRAS.md'), 'utf8')
+  } catch (err) {
+    console.warn('Nao foi possivel ler REGRAS.md:', err)
+    return ''
+  }
+}
 
 /** Handlers de janela/app. */
 export function registerWindowIpc(): void {
@@ -65,7 +87,7 @@ export function registerAgentIpc(): AgentSession {
     if (event.type === 'turn-end' && session) setHistory(session.getHistory())
   }
 
-  session = new AgentSession(emit)
+  session = new AgentSession(emit, { rules: loadRules })
   session.setHistory(getHistory())
 
   ipcMain.handle(Channels.sendMessage, async (_e, text: string) => {

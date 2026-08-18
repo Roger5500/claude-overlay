@@ -178,6 +178,7 @@ ambiente (só em dev):
 | `OVERLAY_AWAY_AFTER_S=5` | encurta o limiar de ausência, para testar o "voltou!" em segundos |
 | `OVERLAY_FIRST_SPEAK_MS=6000` | adianta a primeira fala |
 | `OVERLAY_TICK_MS=100` | baixa a taxa de quadros da caminhada |
+| `OVERLAY_MODEL=claude-opus-5` | troca o modelo do chat (padrão: `claude-sonnet-5`) |
 
 Cacoetes rodam **uma vez só** (1,5 s), então para vê-los numa captura é
 preciso pegar a janela certa — uma rajada de quadros a cada 250 ms funciona.
@@ -242,7 +243,7 @@ agir.
 
 | | Valor |
 |---|---|
-| Modelo das olhadas | Haiku 4.5 (o chat do painel segue no modelo normal) |
+| Modelo das olhadas | Haiku 4.5 (o chat do painel roda em Sonnet) |
 | Custo por olhada | ~US$ 0,002 em regime (cache quente) |
 | Latência | ~7 s |
 | Ambiente | ~10-25 olhadas/hora de uso ativo |
@@ -272,18 +273,56 @@ E o `systemPrompt` do chat usa `{ type: 'preset', preset: 'claude_code',
 append }`. Uma string crua **substituiria** todo o prompt do Claude Code,
 levando junto o comportamento de edição de arquivos e permissões.
 
-## Permissões
+## Permissões: ele age sozinho, dentro de regras escritas
 
-Antes de executar uma ferramenta, o painel pede aprovação (Permitir/Negar),
-espelhando o comportamento do Claude Code no terminal. A negação é efetiva:
-a ferramenta recebe erro e a ação não acontece.
+Não há card de Permitir/Negar. Um mascote que interrompe a cada comando não é
+companhia, é formulário. No lugar da pergunta há duas camadas:
 
-Ressalva importante: hooks `PreToolUse` e regras de permissão configuradas na
-máquina (por exemplo em `~/.claude/settings.json`) são resolvidos **antes** do
-callback do app. Ferramentas auto-aprovadas por essas regras rodam sem passar
-pelo card de permissão. Para tirar o atrito de vez, troque `canUseTool` por
-`permissionMode: 'bypassPermissions'` em `src/main/agent.ts` — ciente de que
-isso deixa o agente executar qualquer coisa sem perguntar.
+- **[REGRAS.md](REGRAS.md)** — o contrato de comportamento, injetado no
+  `systemPrompt` a cada conversa. Diz o que ele faz sem perguntar, o que nunca
+  faz, e o que faz com cuidado. É onde se ajusta o comportamento: editar o
+  arquivo e clicar em "Nova conversa" já vale, sem reiniciar o app
+  (`ensureStarted` relê a cada `query` nova).
+- **[guard.ts](src/main/guard.ts)** — a trava dura, em código. Recusa um
+  punhado de ações destrutivas independentemente do modelo cooperar: `sudo`,
+  `rm -rf` na raiz ou na home, `mkfs`/`dd` em dispositivo, desligar a máquina,
+  `curl | sh`, `git push --force`, escrita em `~/.ssh` e afins, leitura de
+  chave privada.
+
+A divisão é proposital: prompt é persuasão, não garantia. Tudo que não pode
+depender de o modelo obedecer está no `guard.ts`; o resto — avisar antes de
+apagar em massa, não vazar arquivo privado, preferir mudanças reversíveis —
+vive só no `.md`, porque é julgamento e não dá para expressar em regex.
+
+**As duas metades andam juntas:** a seção "O que você nunca faz" do `REGRAS.md`
+espelha a lista do `guard.ts` de propósito, para ele saber da trava de antemão
+em vez de gastar turno batendo nela. Mexeu numa, mexa na outra.
+
+### Por que um hook `PreToolUse`, e não `bypassPermissions`
+
+O gate é um hook `PreToolUse` registrado nas `options` do SDK: veredito `allow`
+roda a ferramenta sem card nenhum, `deny` a faz falhar com uma razão legível,
+que volta ao modelo e vira explicação natural na resposta.
+
+`permissionMode: 'bypassPermissions'` seria o caminho óbvio para tirar as
+perguntas, mas desliga o controle inteiro e não sobraria onde aplicar a trava.
+E o hook não é só conveniência — é o **único** ponto confiável: hooks e regras
+de permissão da máquina (`~/.claude/settings.json`) resolvem **antes** do
+`canUseTool`, então uma trava montada sobre `canUseTool` teria um furo real —
+ferramenta auto-aprovada por regra local nunca chegaria nela. Sobre o hook,
+chega.
+
+O caminho de permissão interativa ficou **dormente, não removido** (o mapa
+`pending`, `resolvePermission`, o card no `ChatPanel`, o canal de IPC). É o
+caminho de volta se um dia se quiser uma faixa intermediária: o hook devolve
+`'ask'` em vez de `'allow'` e a UI volta a funcionar sem escrever nada novo.
+
+### Modelo
+
+O chat roda em **Sonnet** (`claude-sonnet-5`), fixado em `CHAT_MODEL` no
+[agent.ts](src/main/agent.ts) — rápido e bom em tudo. Antes nenhum `model` era
+passado e a sessão caía no default da CLI, que pode mudar sem aviso.
+`OVERLAY_MODEL=<id>` troca o modelo sem editar código.
 
 ## Decisões não óbvias (validadas neste ambiente: Kali, X11, xfwm4)
 
@@ -350,7 +389,7 @@ isso deixa o agente executar qualquer coisa sem perguntar.
 ```
 src/
 ├─ main/       index (bootstrap) · window (janela/shape/arraste)
-│              agent (SDK, streaming, permissões) · ipc · tray · store
+│              agent (SDK, streaming) · guard (trava dura) · ipc · tray · store
 ├─ preload/    contextBridge: API segura para o renderer
 ├─ renderer/   Orb · ChatPanel · MessageInput · mood (expressões)
 │              hooks/useAgentStream · hooks/useInactivity
@@ -360,9 +399,8 @@ src/
 ## Backlog (fora do escopo desta fase)
 
 - **Fase 2**: múltiplas conversas/sessões; drag-and-drop de arquivos; seleção
-  de modelo pela UI; "permitir sempre" usando os `suggestions` do
-  `canUseTool`; renderização de markdown nas respostas (hoje o texto sai
-  cru, com `**` visível).
+  de modelo pela UI; edição do `REGRAS.md` pela bandeja; renderização de
+  markdown nas respostas (hoje o texto sai cru, com `**` visível).
 - **Fase 3**: empacotamento AppImage/.deb (o auto-start já está feito; depois
   de empacotar, o lançador deve apontar para o binário instalado em vez do
   `node_modules` do projeto).
