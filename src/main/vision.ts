@@ -1,6 +1,7 @@
 import { desktopCapturer } from 'electron'
+import type { DesktopCapturerSource } from 'electron'
 import type { CapturedImage } from '../shared/ipc.js'
-import { refreshNow } from './watcher.js'
+import { currentWindowId, refreshNow } from './watcher.js'
 
 /**
  * Captura da janela ativa, para o mascote poder ver o que voce esta fazendo.
@@ -33,6 +34,29 @@ const JPEG_QUALITY = 70
 const DIFF_SIZE = 48
 
 /**
+ * Acha a fonte de captura da janela alvo — por ID primeiro, titulo depois.
+ *
+ * O ID e a via confiavel: verificado nesta plataforma, `desktopCapturer`
+ * nomeia as fontes de janela como `window:<id X11 em decimal>:<indice>`, o
+ * mesmo numero que o `xdotool getactivewindow` devolve. Casar por titulo era
+ * a unica via antes, e ela quebra justamente no WhatsApp Web: o titulo
+ * carrega o contador de nao-lidas ("(3) WhatsApp - Chromium") e muda sozinho
+ * a cada mensagem que chega. Um titulo guardado ha segundos ja nao casa com
+ * nada, `find` devolve `undefined`, e a captura falha sem motivo aparente —
+ * foi assim que um envio abortou dizendo "nao consegui capturar a janela".
+ *
+ * O titulo fica como plano B para quando nao ha ID (watcher indisponivel).
+ */
+function findWindowSource(sources: DesktopCapturerSource[], title: string): DesktopCapturerSource | undefined {
+  const id = currentWindowId()
+  if (id) {
+    const byId = sources.find((s) => s.id.startsWith(`window:${id}:`))
+    if (byId) return byId
+  }
+  return sources.find((s) => s.name === title)
+}
+
+/**
  * Miniatura crua da janela ativa, para comparar com a anterior.
  *
  * E o que segura o custo do observador: comparar dois bitmaps de 48x48
@@ -47,7 +71,7 @@ export async function captureActiveWindowThumb(): Promise<Buffer | null> {
       types: ['window'],
       thumbnailSize: { width: DIFF_SIZE, height: DIFF_SIZE }
     })
-    const source = sources.find((s) => s.name === title)
+    const source = findWindowSource(sources, title)
     if (!source || source.thumbnail.isEmpty()) return null
     return source.thumbnail.toBitmap()
   } catch {
@@ -76,7 +100,7 @@ export async function captureActiveWindow(): Promise<CapturedImage | null> {
       thumbnailSize: THUMB
     })
 
-    const source = sources.find((s) => s.name === title)
+    const source = findWindowSource(sources, title)
     if (!source || source.thumbnail.isEmpty()) return null
 
     let image = source.thumbnail

@@ -20,6 +20,25 @@ export type Verdict = { ok: true } | { ok: false; reason: string }
 
 const OK: Verdict = { ok: true }
 
+/**
+ * Ferramentas que exigem confirmacao explicita do usuario antes de rodar —
+ * nem auto-liberadas como o resto de `mcp__overlay__*`, nem bloqueadas por
+ * codigo: ficam no meio, num card de Permitir/Negar (ver `canUseTool` em
+ * `agent.ts`, que reativa o caminho de permissao interativa deixado
+ * dormente de proposito para este caso).
+ *
+ * Hoje so tem uma entrada: mandar mensagem para alguem em nome do usuario e
+ * uma acao que sai da maquina e chega em outra pessoa — o mesmo principio de
+ * "publicar e diferente de salvar" do REGRAS.md, so que aqui a checagem e em
+ * codigo porque nao da para confiar so no modelo lembrar de perguntar.
+ */
+const CONFIRM_TOOLS = new Set(['mcp__overlay__enviar_mensagem_whatsapp'])
+
+/** True quando a ferramenta precisa de um card de confirmacao antes de rodar, em vez de allow/deny automatico. */
+export function needsConfirmation(toolName: string): boolean {
+  return CONFIRM_TOOLS.has(toolName)
+}
+
 /** Diretorios onde escrever e proibido: credencial e config do proprio app. */
 const PROTECTED_DIRS = [
   '.ssh',
@@ -132,6 +151,9 @@ function stringField(input: unknown, key: string): string | null {
  */
 export function checkAction(toolName: string, input: unknown): Verdict {
   // Ferramentas do proprio overlay (observar_fluxo e cia): sempre liberadas.
+  // Excecao: as de CONFIRM_TOOLS nunca chegam aqui — o hook em agent.ts
+  // checa `needsConfirmation` antes de chamar `checkAction` e desvia para o
+  // card de permissao.
   if (toolName.startsWith('mcp__overlay__')) return OK
 
   if (toolName === 'Bash') {

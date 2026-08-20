@@ -18,6 +18,45 @@ npm start          # roda o build sem empacotar
 Atalho global: `Ctrl+Shift+Space` abre/fecha o painel de qualquer app.
 O ícone na bandeja tem "Abrir/fechar painel", "Mostrar/ocultar orb" e "Sair".
 
+## Ubuntu (sessão X11)
+
+O resto deste README foi validado em Kali/xfwm4 (ver "Decisões não óbvias"
+mais abaixo). Esta seção cobre especificamente o que muda para rodar em
+Ubuntu, a partir do código-fonte, do mesmo jeito que acima — sem
+empacotamento (`.deb`/`AppImage` é item de backlog, ver o final do arquivo).
+
+**Pacotes necessários:**
+
+- `sudo apt install xdotool` — sem ele o app não trava, mas perde a maior
+  parte do que faz o mascote parecer vivo: título da janela ativa, mira
+  certeira de "ver a tela" e todas as falas contextuais (ver
+  [watcher.ts](src/main/watcher.ts)).
+- Node.js/npm — Ubuntu Desktop não traz por padrão. O `apt install nodejs
+  npm` da distro funciona, mas costuma vir desatualizado; para uma LTS
+  recente, prefira o [NodeSource](https://github.com/nodesource/distributions).
+
+**Escolha "Ubuntu on Xorg" no login.** Na tela do GDM, clique na engrenagem ⚙
+ao lado do usuário/senha e troque o padrão (Wayland) por **"Ubuntu on
+Xorg"**. O app depende de X11 de ponta a ponta — `xdotool`, o recorte de
+janela (`setShape`), a captura por título, o posicionamento livre do
+mascote — e nada disso tem equivalente funcional sob Wayland puro. Sobe sob
+Wayland mesmo assim (não trava), mas com um aviso no console e um item cinza
+no menu da bandeja avisando a causa.
+
+**Ícone na bandeja:** Ubuntu já vem com a extensão AppIndicator habilitada
+por padrão, diferente de um GNOME vanilla — o ícone deve aparecer sem
+configuração extra. Se sumir, confira em Extensões do GNOME se "Ubuntu
+AppIndicators" segue ativa.
+
+**Riscos ainda não validados no Mutter** (o compositor do GNOME/Ubuntu; tudo
+abaixo só foi testado no xfwm4 do Kali):
+
+| O quê | Sintoma se quebrar | Mitigação |
+|---|---|---|
+| `setVisibleOnAllWorkspaces` chamado depois de `show()` ([window.ts](src/main/window.ts)) — workaround documentado para o xfwm4 | Mascote some ao trocar de área de trabalho virtual | Nenhuma pronta; a validar |
+| `setAlwaysOnTop(true, 'screen-saver')` — Mutter é historicamente mais restritivo que xfwm4 | Mascote fica atrás de outras janelas ou do painel superior | Nenhuma pronta; a validar |
+| `setShape()` para o recorte de click-through | Clique não atravessa como esperado, ou hitbox errada | `OVERLAY_NO_CLICKTHROUGH=1 npm start` desliga o recorte — a janela volta a ser retangular, cliques na área transparente ao redor deixam de atravessar, mas a hitbox do mascote volta a ser confiável |
+
 ## Iniciar junto com o sistema
 
 Ligue/desligue pela bandeja, em **"Iniciar com o sistema"**. Ligado, o app
@@ -42,6 +81,113 @@ de dev. Depois de mexer no código, rode `npm run build`, senão o próximo logi
 sobe a versão antiga. E como o caminho do projeto fica gravado no lançador,
 mover a pasta quebra o autostart — abra o app uma vez de dentro da pasta nova
 e ele se reescreve sozinho.
+
+## Quanto ainda dá para usar
+
+O topo do painel mostra o mesmo que o "Account & usage": quanto sobra da
+janela de **5 horas** e da de **7 dias**, e quando cada uma zera. A barra
+enche com o que já foi **usado** — cresce conforme aperta — e o número diz o
+que **resta**, que é a pergunta de quem olha. Passando de 75% ela fica âmbar,
+de 90% vermelha.
+
+**Não há contagem de tokens, e não é omissão nossa:** para plano de
+assinatura o servidor não expõe tokens restantes — nem o "Account & usage"
+mostra isso. O que existe é percentual por janela, e é o que dá para espelhar.
+
+O menu da bandeja repete a mesma linha em texto, para consultar sem abrir o
+painel. Só aparece depois da primeira leitura: medir exige uma sessão do
+agente de pé, e abrir uma só para montar o menu subiria o processo da CLI em
+todo login, mesmo para quem não vai conversar.
+
+A leitura acontece ao abrir o painel e ao fim de cada turno, com no mínimo
+1 min entre idas à rede. Ela **não gasta token**: é um *control request* do
+SDK, não uma chamada ao modelo.
+
+**Detalhe frágil, de propósito exposto:** o método do SDK se chama
+`usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET` — o nome avisa
+que pode sumir a qualquer versão. Por isso [usage.ts](src/main/usage.ts)
+checa se ele existe em runtime, lê campo a campo tolerando nulos, e trata
+qualquer falha como "sem medidor" preservando a última leitura boa. No dia em
+que o SDK renomear isso, o medidor some sozinho e o resto do app continua.
+
+## Quando o plano acaba: você decide, não ele
+
+Estourando a janela de 5 horas ou a semanal, o app **para de enviar tudo** —
+chat e olhadas do observador — e mostra duas opções: continuar gastando
+**créditos (dinheiro de verdade)** ou **ficar parado** até a janela virar. A
+escolha aparece no painel e também no menu da bandeja, porque o painel pode
+estar fechado justamente na hora em que isso acontece.
+
+O motor é [spendGate.ts](src/main/spendGate.ts).
+
+**O que dá e o que não dá para garantir.** Não existe jeito de pedir ao
+servidor "use o plano, mas não gaste crédito": o SDK apenas *reporta* o
+overage (`isUsingOverage`, `overageStatus`), não o controla, e `maxBudgetUsd`
+corta a query inteira por custo sem distinguir plano de crédito. O que este
+app controla é **se a requisição sai** — e o que não sai não é cobrado de
+lugar nenhum. Por isso o portão fecha do lado de cá, em vez de tentar mandar
+num faturamento que não é dele.
+
+Três decisões que sustentam isso:
+
+- **Fecha por padrão, mas só com certeza.** Estourou e você ainda não
+  escolheu: nada é enviado. O contrário gastaria seu dinheiro para só depois
+  perguntar se podia. Mas "na dúvida" não conta como estouro — sem leitura de
+  consumo, ou com a API fora do ar, o app funciona normal; travar por falha de
+  medição seria pior que o problema.
+- **A decisão expira com a janela.** Autorizar vale só até *aquela* janela
+  virar — nunca "para sempre". Trocou a janela, mudou o horário de reset ou
+  passou do prazo, e ele pergunta de novo. O ponto é decidir a cada estouro,
+  não marcar uma opção e esquecer que existe.
+- **O observador para primeiro.** Ele é o único que gasta sozinho, sem você
+  pedir. Sem essa trava, escolher "ficar parado" silenciaria o chat e deixaria
+  as olhadas torrando crédito por conta própria.
+
+O bloqueio é no `AgentSession.send()`, antes de a mensagem entrar no histórico
+ou na fila — não é um aviso na tela que dá para contornar.
+
+Para inspecionar sem estourar o plano de verdade:
+`OVERLAY_SPEND_GATE=deciding npm run dev` (também aceita `allowed` e
+`blocked`).
+
+### Sem cota, ele vai esperar num canto
+
+Quando a **janela de 5 horas** chega a 100% e você não autorizou gasto, o
+mascote **caminha até o canto mais próximo e fica lá em modo de espera** —
+olhos como uma barra de carregamento varrendo, corpo respirando devagar e mais
+apagado. Quando a janela vira, ele volta a passear sozinho, sem você precisar
+fazer nada.
+
+**Só a de 5 horas manda ele para o canto.** A semanal também bloqueia o envio
+(o portão acima cuida disso), mas ela leva dias para virar, e um mascote
+encolhido num canto por dois dias é sumiço, não espera. As duas perguntas são
+diferentes e por isso têm sinais diferentes no código: `canSpend()` responde
+"posso gastar?" e erra para o lado seguro, bloqueando com qualquer indício de
+estouro; `isSessionExhausted()` responde "devo ir esperar?" e exige evidência
+positiva de que foi a de 5 horas — o percentual medido, ou um `rejected` em
+que o próprio SDK informou `five_hour`. Sem essa separação, um `rejected` sem
+tipo informado faria ele sumir da tela sem motivo.
+
+O canto é o mais próximo, e não um fixo: sem cota, cada quadro de caminhada é
+CPU gasta à toa, e atravessar a tela inteira só para ficar parado seria a pior
+hora de fazer isso.
+
+Três detalhes que essa funcionalidade forçou:
+
+- **A cara de espera vem antes de `error` na cascata de humor.** O próprio
+  bloqueio de gasto emite um erro no painel, e sem essa precedência o mascote
+  ficaria com o `X X` vermelho de "quebrou" — quando a verdade é "acabou a
+  cota e ele está esperando", que se resolve sozinho.
+- **`outOfTokens` não entra no `shouldStayPut()`.** Ele precisa poder *andar*
+  até o canto antes de congelar; quem trata isso é o `tick()`, que só o
+  imobiliza depois da chegada. Arrastar, painel aberto e ausência continuam
+  mandando mais que o modo de espera.
+- **A releitura de consumo roda sempre, não só quando ele já está bloqueado.**
+  A primeira versão se auto-travava: a leitura só acontecia ao abrir o painel
+  ou ao fim de um turno, então sem nunca ler o portão ficava em `ok` para
+  sempre e a checagem "só quando bloqueado" nunca disparava — o mascote só
+  descobria a cota acabada quando você abria o painel, o oposto de ir esperar
+  sozinho.
 
 ## Credenciais
 
@@ -142,6 +288,7 @@ primeira que casar vence ([mood.ts](src/renderer/mood.ts)).
 | `thinking` | gerando resposta | blocos erguidos |
 | `done` | turno acabou (~2,5s, painel fechado) | `^ ^` |
 | `attentive` | painel aberto, parado | blocos mais altos |
+| `recharging` | janela de 5 h em 100%; esperando num canto | barras varrendo como carregamento, corpo apagado |
 | `sleeping` | ausente da máquina (~150 s sem mouse/teclado) | tracinhos baixos, apagado |
 | `curious` | sorteada numa parada | olhos arregalados, pisca mais rápido |
 | `content` | sorteada numa parada | sorriso raso, respiração longa |
@@ -159,11 +306,39 @@ diferentes (0,26 s e 0,34 s) de propósito: sincronizadas pareceriam marcha,
 dessincronizadas parecem chute de bicho pendurado.
 
 A cara normal é a do adesivo: dois blocos pretos. A família `idle` /
-`thinking` / `attentive` compartilha esse formato — muda só a altura e a
-posição — para a identidade não se perder a cada troca de estado. Truque de
+`thinking` / `attentive` / `held` compartilha esse formato — muda só a altura e
+a posição — para a identidade não se perder a cada troca de estado. Truque de
 desenho em [mascot.ts](src/shared/mascot.ts): um segmento vertical com traço
 grosso e ponta reta (`butt`) já vira um retângulo cheio, então o bloco cabe no
 mesmo mecanismo de path das outras expressões, sem caso especial.
+
+### Como uma cara vira outra
+
+Trocar o `d` dos olhos no mesmo quadro em que o humor muda é um corte seco bem
+no meio da única parte do mascote que carrega emoção. São dois caminhos, e
+quem escolhe é [useMascotEyes.ts](src/renderer/hooks/useMascotEyes.ts):
+
+- **Dentro da família de blocos, interpola.** Como as quatro caras são a mesma
+  barra em alturas diferentes, o renderer desenha sempre a barra canônica e
+  chega nas outras por `transform` — que o CSS anima (260 ms, com um exagero
+  de alguns pixels no fim, para assentar em vez de parar seco). Por isso as
+  alturas moram em números (`blockEyes`) e não num `d` escrito à mão: path e
+  morph escritos separados podiam discordar, e a discordância só apareceria no
+  meio da transição.
+- **Fora dela, pisca.** Um `X` e um sorriso não têm como se corresponder ponto
+  a ponto, então a troca acontece com a pálpebra fechada — fecha em 90 ms,
+  troca o path, abre em 160 ms. É como desenho animado muda de expressão.
+
+Duas consequências que valem lembrar ao mexer:
+
+- **Quatro grupos aninhados nos olhos** (`lid` → `eyes` → `gaze` → `shape`),
+  um `transform` para cada trabalho: piscada de troca, humor, direção do
+  olhar e morph. Empilhar dois deles no mesmo elemento faria a última regra do
+  CSS a casar apagar a outra — foi por isso que `gaze` já existia separado.
+- **Rajada de trocas vira corte seco.** Num turno com várias ferramentas o
+  humor pula `working` ↔ `thinking` a cada chamada, às vezes com menos de meio
+  segundo entre elas; piscando em todas, ele passaria boa parte do turno de
+  olho fechado (`MIN_LID_GAP_MS`).
 
 `waiting` cobre uma lacuna real: com o painel fechado, um pedido de permissão
 travaria o turno sem nenhum aviso na tela.
@@ -179,6 +354,7 @@ ambiente (só em dev):
 | `OVERLAY_FIRST_SPEAK_MS=6000` | adianta a primeira fala |
 | `OVERLAY_TICK_MS=100` | baixa a taxa de quadros da caminhada |
 | `OVERLAY_MODEL=claude-opus-5` | troca o modelo do chat (padrão: `claude-sonnet-5`) |
+| `OVERLAY_SPEND_GATE=deciding` | força o portão de gasto (`deciding`/`allowed`/`blocked`) |
 
 Cacoetes rodam **uma vez só** (1,5 s), então para vê-los numa captura é
 preciso pegar a janela certa — uma rajada de quadros a cada 250 ms funciona.
@@ -388,11 +564,11 @@ passado e a sessão caía no default da CLI, que pode mudar sem aviso.
 
 ```
 src/
-├─ main/       index (bootstrap) · window (janela/shape/arraste)
+├─ main/       index (bootstrap) · window (janela/shape/arraste) · usage (medidor)
 │              agent (SDK, streaming) · guard (trava dura) · ipc · tray · store
 ├─ preload/    contextBridge: API segura para o renderer
 ├─ renderer/   Orb · ChatPanel · MessageInput · mood (expressões)
-│              hooks/useAgentStream · hooks/useInactivity
+│              hooks/useAgentStream · hooks/useMascotEyes (troca de cara)
 └─ shared/     ipc (contrato dos canais) · mascot (silhueta e olhos)
 ```
 

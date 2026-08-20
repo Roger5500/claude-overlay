@@ -10,7 +10,9 @@ import {
   SPEECH_GAP,
   SPEECH_HEIGHT,
   SPEECH_HEIGHT_ASK,
-  SPEECH_WIDTH
+  SPEECH_WIDTH,
+  THOUGHT_GAP,
+  THOUGHT_SIZE
 } from '../shared/ipc.js'
 import { mascotShapeRects } from '../shared/mascot.js'
 import { getOrbPosition, setOrbPosition } from './store.js'
@@ -24,10 +26,10 @@ function speechBoxHeight(): number {
 }
 
 /**
- * A janela tem tres tamanhos. O mascote ocupa um canto diferente em cada um,
+ * A janela tem quatro tamanhos. O mascote ocupa um canto diferente em cada um,
  * mas a posicao dele na tela (`anchor`) nunca muda por causa disso.
  */
-type Layout = 'orb' | 'panel' | 'speech'
+type Layout = 'orb' | 'panel' | 'speech' | 'thought'
 
 interface Point {
   x: number
@@ -60,6 +62,9 @@ function layoutSize(l: Layout): { width: number; height: number } {
   if (l === 'speech') {
     return { width: SPEECH_WIDTH, height: speechBoxHeight() + SPEECH_GAP + ORB_SIZE }
   }
+  if (l === 'thought') {
+    return { width: ORB_SIZE, height: THOUGHT_SIZE + THOUGHT_GAP + ORB_SIZE }
+  }
   return { width: ORB_SIZE, height: ORB_SIZE }
 }
 
@@ -80,7 +85,13 @@ function mascotOffset(l: Layout): Point {
   const corner = cornerFor(l)
   return {
     x: corner.endsWith('right') ? width - ORB_SIZE : 0,
-    y: corner.startsWith('bottom') ? height - ORB_SIZE : 0
+    // O balao de pensamento e o unico que NAO deriva o eixo Y do canto: ele
+    // fica sempre ACIMA da cabeca, entao o mascote fica sempre embaixo da
+    // janela. Isso so e seguro porque, no modo de espera, ele estaciona num
+    // canto INFERIOR da tela (ver `nearestCorner` em creature.ts) — ha folga
+    // acima, e o clamp de `applyBounds` nao empurra a janela (o que reescreveria
+    // a ancora e deslocaria o mascote de vez).
+    y: l === 'thought' || corner.startsWith('bottom') ? height - ORB_SIZE : 0
   }
 }
 
@@ -160,7 +171,49 @@ function applyShape(): void {
     ])
     return
   }
+  if (layout === 'thought') {
+    // O balao fica sempre no topo da janela (o mascote e que desce), entao o
+    // retangulo dele nao depende do canto. So a largura do balao entra no
+    // recorte — sobra invisivel aqui viraria um capturador de cliques ao lado
+    // do mascote, que e justamente o que o recorte existe para evitar.
+    win.setShape([
+      { x: 0, y: 0, width: ORB_SIZE, height: THOUGHT_SIZE },
+      ...mascotShapeRects(ORB_SIZE, mascotOffset('thought'))
+    ])
+    return
+  }
   win.setShape(mascotShapeRects(ORB_SIZE))
+}
+
+/**
+ * Roda `action` com a janela do overlay temporariamente invisivel ao mouse,
+ * restaurando o recorte normal ao terminar (mesmo se `action` lancar).
+ *
+ * Existe por causa de um bug real de envio no WhatsApp: a janela do overlay
+ * e `alwaysOnTop` no nivel `screen-saver` e, com o painel aberto,
+ * `applyShape()` a recorta como um retangulo solido — que engole qualquer
+ * clique sintetico mirado na janela de tras. O `xdotool` reportava sucesso
+ * (o comando rodou), a mensagem nunca era digitada, e o app dizia que tinha
+ * enviado. Um `setShape([])` (lista vazia = area clicavel nenhuma) faz os
+ * cliques atravessarem durante a automacao.
+ *
+ * Isto **nao** contradiz a decisao documentada acima de preferir `setShape`
+ * a `setIgnoreMouseEvents`: aquele problema era nao conseguir detectar o
+ * cursor voltando depois de ignorar o mouse (dependia de rastrear o
+ * cursor do usuario). Aqui a janela cega dura alguns milissegundos, e quem
+ * a fecha e o proprio `finally` — nao ha cursor nenhum para rastrear.
+ */
+export async function withClickThrough<T>(action: () => Promise<T>): Promise<T> {
+  if (!win || win.isDestroyed() || process.env['OVERLAY_NO_CLICKTHROUGH']) return action()
+  win.setShape([])
+  try {
+    // O recorte vazio precisa chegar ao servidor X antes do clique; sem esta
+    // folga o clique pode ser processado com a forma antiga ainda valendo.
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    return await action()
+  } finally {
+    applyShape()
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -342,6 +395,39 @@ export function setSpeechOpen(open: boolean, asking = false): Corner {
 
 export function isSpeaking(): boolean {
   return layout === 'speech'
+}
+
+// ---------------------------------------------------------------------------
+// Balao de pensamento (modo de espera da cota)
+// ---------------------------------------------------------------------------
+
+/**
+ * Abre ou fecha o balao de pensamento — a moeda girando enquanto ele espera a
+ * cota voltar.
+ *
+ * Reusa a mesma maquina do balao de fala (`setLayout` -> `applyBounds` +
+ * `applyShape`); o que muda e so o tamanho da caixa e o fato de ela ficar
+ * sempre acima da cabeca.
+ *
+ * O canto ainda e escolhido por `chooseCorner`, mas so o eixo horizontal
+ * importa aqui (para o balao crescer para o lado que cabe); o vertical e
+ * ignorado por `mascotOffset`, que fixa o mascote embaixo.
+ */
+export function setThoughtOpen(open: boolean): Corner {
+  if (!win || win.isDestroyed() || isPanelOpen()) return speechCorner
+  if (open) {
+    speechCorner = chooseCorner('thought')
+    setLayout('thought')
+  } else if (layout === 'thought') {
+    // So fecha se o balao aberto for o de pensamento: fechar as cegas
+    // atropelaria um balao de fala que tenha aberto no meio.
+    setLayout('orb')
+  }
+  return speechCorner
+}
+
+export function isThinkingBubbleOpen(): boolean {
+  return layout === 'thought'
 }
 
 // ---------------------------------------------------------------------------

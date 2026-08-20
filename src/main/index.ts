@@ -6,13 +6,18 @@ import { canSpeak, say, setPaused, setSystemAway, startCreature, stopCreature } 
 import {
   disposeAgent,
   flushHistory,
+  refreshUsage,
   registerAgentIpc,
   registerSpeechIpc,
   registerWindowIpc
 } from './ipc.js'
 import { setObserving, startObserver, stopObserver } from './observer.js'
+import { isWaylandSession } from './session.js'
 import { getAutostart, getObserving, getQuiet, getPaused, initStore } from './store.js'
-import { createTray, destroyTray } from './tray.js'
+import { startRouterDaemon, stopRouterDaemon } from './pythonRouter.js'
+import { onSpendGateChanged } from './spendGate.js'
+import { createTray, destroyTray, refreshTray } from './tray.js'
+import { onUsageChanged } from './usage.js'
 import { createOverlayWindow, getWindow, persistPosition, togglePanel } from './window.js'
 import { currentTitle, startWatcher, stopWatcher } from './watcher.js'
 
@@ -36,8 +41,31 @@ const FIRST_SPEAK_MS = Number(process.env['OVERLAY_FIRST_SPEAK_MS'] ?? 90_000)
 const AWAY_AFTER_S = Number(process.env['OVERLAY_AWAY_AFTER_S'] ?? 150)
 const AWAY_POLL_MS = 10_000
 
+/**
+ * De quanto em quanto tempo conferir a cota do plano.
+ *
+ * Roda SEMPRE, e nao so quando ele ja esta bloqueado — essa foi a versao
+ * errada da primeira tentativa, e ela se auto-travava: a leitura de consumo
+ * so acontecia ao abrir o painel ou ao fim de um turno, entao, sem nunca ler,
+ * o portao ficava em `ok` para sempre e a checagem "so quando bloqueado" nunca
+ * disparava. Na pratica o mascote so descobria que a cota acabou quando voce
+ * abria o painel — exatamente o contrario de ir esperar sozinho no canto.
+ *
+ * E de graca em token (control request do SDK, nao chamada ao modelo). O custo
+ * real e manter o processo da CLI de pe desde o inicio, o que este app ja faz
+ * assim que voce conversa a primeira vez.
+ */
+const TOKEN_RECHECK_MS = 3 * 60_000
+
+/**
+ * Espera antes da primeira leitura, para nao competir com a subida da janela
+ * e do mascote — que e o momento mais sensivel a CPU no boot.
+ */
+const FIRST_TOKEN_CHECK_MS = 30_000
+
 let speakTimer: NodeJS.Timeout | null = null
 let awayTimer: NodeJS.Timeout | null = null
+let tokenTimer: NodeJS.Timeout | null = null
 
 function nextSpeakDelay(): number {
   return SPEAK_MIN_MS + Math.random() * (SPEAK_MAX_MS - SPEAK_MIN_MS)
@@ -93,6 +121,21 @@ function pollAway(): void {
 app.commandLine.appendSwitch('enable-transparent-visuals')
 if (!process.env['OVERLAY_GPU']) app.disableHardwareAcceleration()
 
+// O app depende de X11 de ponta a ponta (xdotool, recorte de janela via
+// setShape, captura por titulo, posicionamento absoluto) — nada disso tem
+// equivalente sob Wayland puro. Sem este aviso, a sessao errada degrada tudo
+// de forma silenciosa: parece bug, e e so a sessao grafica. Nao trava o app —
+// ele segue tentando rodar, so avisa a causa (ver tambem tray.ts, que
+// repete o aviso no menu para quem sobe via autostart, sem terminal).
+if (isWaylandSession()) {
+  console.warn(
+    '[claude-overlay] Sessao Wayland detectada (XDG_SESSION_TYPE/WAYLAND_DISPLAY) — ' +
+      'este app depende de X11 e nao funciona direito aqui: o mascote pode nao se mover, ' +
+      "perder percepcao e falhar ao capturar a janela ativa. Isso nao e bug — reinicie a " +
+      "sessao escolhendo 'Ubuntu on Xorg' (ou equivalente) na tela de login. Continuando mesmo assim."
+  )
+}
+
 // Instancia unica: uma segunda execucao apenas revela a janela existente.
 if (!app.requestSingleInstanceLock()) {
   app.quit()
@@ -106,10 +149,21 @@ if (!app.requestSingleInstanceLock()) {
     registerSpeechIpc()
     createOverlayWindow()
     createTray()
+    // O menu e um snapshot: sem isto o consumo na bandeja ficaria congelado no
+    // que existia quando o menu foi montado.
+    onUsageChanged(() => refreshTray())
+    onSpendGateChanged(() => refreshTray())
 
     // Reescreve o .desktop a cada inicializacao: se o arquivo for apagado na
     // mao, ou se o projeto mudar de pasta, ele se corrige sozinho.
     syncAutostart(getAutostart())
+
+    // Sobe o roteador de atalhos (pet_router/) em segundo plano. Nao
+    // bloqueia o boot do app nem trava nada se falhar — ver os avisos dentro
+    // de startRouterDaemon() para os casos de venv ausente ou daemon ja de
+    // pe. Ate ele responder, `matchShortcut` simplesmente devolve `null` e
+    // as mensagens seguem para o LLM normalmente.
+    void startRouterDaemon()
 
     setPaused(getPaused())
     startCreature()
@@ -123,6 +177,12 @@ if (!app.requestSingleInstanceLock()) {
     })
     scheduleSpeech(FIRST_SPEAK_MS)
     awayTimer = setInterval(pollAway, AWAY_POLL_MS)
+    // Sem isto ele so descobriria a cota acabada ao abrir o painel, e nunca
+    // perceberia a janela virando enquanto espera parado no canto.
+    setTimeout(() => {
+      void refreshUsage({ force: true })
+      tokenTimer = setInterval(() => void refreshUsage({ force: true }), TOKEN_RECHECK_MS)
+    }, FIRST_TOKEN_CHECK_MS)
 
     if (!globalShortcut.register(TOGGLE_SHORTCUT, () => togglePanel())) {
       console.warn(`Nao foi possivel registrar o atalho global ${TOGGLE_SHORTCUT} (ja em uso?).`)
@@ -137,9 +197,11 @@ if (!app.requestSingleInstanceLock()) {
   app.on('before-quit', () => {
     if (speakTimer) clearTimeout(speakTimer)
     if (awayTimer) clearInterval(awayTimer)
+    if (tokenTimer) clearInterval(tokenTimer)
     stopWatcher()
     stopObserver()
     stopCreature()
+    stopRouterDaemon()
     persistPosition()
     flushHistory()
     disposeAgent()

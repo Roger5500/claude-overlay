@@ -1,6 +1,7 @@
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
-import { getFlowLog, getUnderstanding, isFocusing, startFocus, stopFocus } from './observer.js'
+import { sendWhatsAppMessage } from './chatSender.js'
+import { getFlowLog, getUnderstanding, isFocusing, readChatNow, startFocus, stopFocus } from './observer.js'
 
 /**
  * Ferramentas que o proprio Claude chama durante a conversa.
@@ -36,14 +37,30 @@ export const overlayTools = createSdkMcpServer({
     'consegue observar a janela ativa dele. Use `observar_fluxo` quando o usuario ' +
     'pedir para voce acompanhar, ver ou entender algo que ele vai fazer na tela ' +
     '(ex.: "veja esse fluxo", "acompanha o que eu vou fazer"). Depois use ' +
-    '`ler_observacoes` para saber o que aconteceu.',
+    '`ler_observacoes` para saber o que aconteceu. Use `ler_conversa_agora` sempre ' +
+    'que o usuario pedir para voce ler, ver ou responder uma conversa de chat ' +
+    '(WhatsApp, Telegram, etc.) que ja esta aberta na tela dele AGORA — funciona na ' +
+    'hora, mesmo sem nenhum aviso espontaneo ter aparecido, e mesmo com o observador ' +
+    'desligado; NAO use `observar_fluxo` para isso (aquele e para acompanhar um fluxo ' +
+    'que vai acontecer, nao para ler algo que ja esta na tela). Para responder alguem, use ' +
+    '`enviar_mensagem_whatsapp`: ela abre a conversa do contato sozinha se precisar, confere ' +
+    'por visao que abriu a pessoa certa, e pede confirmacao do usuario na primeira mensagem ' +
+    'para cada contato. GRUPOS estao fora do escopo deste app: nunca sao lidos nem respondidos, ' +
+    'nem quando o usuario pede explicitamente.',
   tools: [
     tool(
       'observar_fluxo',
-      'Passa a observar a tela do usuario de perto por alguns minutos, registrando passo a passo o que ele faz. Use quando ele pedir para voce acompanhar ou entender um fluxo que ele vai demonstrar.',
-      { minutos: z.number().min(1).max(10).describe('Por quantos minutos acompanhar (1 a 10)') },
+      'Passa a observar a tela do usuario de perto por alguns minutos, registrando passo a passo o que ele faz. Use quando ele pedir para voce acompanhar ou entender um fluxo que ele vai demonstrar — nao para ler algo que ja esta na tela agora (isso e `ler_conversa_agora`).',
+      {
+        minutos: z
+          .number()
+          .min(1)
+          .max(10)
+          .optional()
+          .describe('Por quantos minutos acompanhar (1 a 10). Omitido, usa 3.')
+      },
       async ({ minutos }) => {
-        const { minutes } = startFocus(minutos)
+        const { minutes } = startFocus(minutos ?? 3)
         // O aviso de nao esperar e literal porque, sem ele, o modelo tentou
         // rodar `sleep 125` no Bash para "aguardar a janela de observacao" —
         // gasto inutil e turno travado a toa.
@@ -82,9 +99,63 @@ export const overlayTools = createSdkMcpServer({
         const current = getUnderstanding()
         if (!current) return text('Ainda nao tenho leitura nenhuma — o observador pode estar desligado.')
         const age = Math.round((Date.now() - current.at) / 1000)
+        const chat = current.chat
         return text(
-          `Ha ${age}s: ${current.doing}` + (current.notable ? `\nNotou: ${current.notable}` : '')
+          `Ha ${age}s: ${current.doing}` +
+            (current.notable ? `\nNotou: ${current.notable}` : '') +
+            (chat
+              ? `\nChat aberto (${chat.app}${chat.contact ? `, ${chat.contact}` : ''}): ` +
+                `"${chat.lastMessage ?? '(sem resumo)'}"` +
+                (chat.awaitingReply ? ' — parece esperar resposta' : '')
+              : '')
         )
+      }
+    ),
+    tool(
+      'ler_conversa_agora',
+      'Tira uma foto da tela NESTE INSTANTE e le a conversa de chat (WhatsApp, Telegram, Discord etc.) que ' +
+        'estiver aberta — quem esta nela e a ultima mensagem visivel. Funciona a qualquer momento, sob pedido: ' +
+        'nao depende do observador estar ligado, nem de nenhuma mensagem ter sido detectada sozinha antes. Use ' +
+        'sempre que o usuario pedir para ler, ver ou responder uma conversa que ja esta na tela dele agora. ' +
+        'Conversas em GRUPO nunca sao lidas: se o que estiver aberto for um grupo, esta ferramenta responde ' +
+        'como se nao houvesse conversa nenhuma na tela.',
+      {},
+      async () => {
+        const { observation, reason } = await readChatNow()
+        if (!observation) return text(reason ?? 'Não consegui ler a tela agora.')
+        if (!observation.chat) {
+          return text(
+            `A janela ativa não parece ser uma conversa de chat (o que vi: ${observation.doing}). ` +
+              'Abra a conversa que você quer que eu leia e tente de novo.'
+          )
+        }
+        const chat = observation.chat
+        return text(
+          `Conversa no ${chat.app}${chat.contact ? ` com ${chat.contact}` : ''}: ` +
+            `"${chat.lastMessage ?? '(não consegui ler o conteúdo)'}"` +
+            (chat.awaitingReply ? ' — parece esperar resposta.' : ' — não parece esperar resposta agora.')
+        )
+      }
+    ),
+    tool(
+      'enviar_mensagem_whatsapp',
+      'Manda uma mensagem de texto para um contato no WhatsApp Web, em nome do usuario. Se a conversa com esse ' +
+        'contato ainda nao estiver aberta, a propria ferramenta procura pelo nome e abre — conferindo por uma ' +
+        'olhada na tela que abriu a pessoa certa antes de digitar qualquer coisa. O WhatsApp Web precisa estar ' +
+        'aberto na janela ativa. Nunca manda para GRUPO: se o nome corresponder a um grupo, a ferramenta recusa. ' +
+        'Se o nome for ambiguo (varios contatos parecidos), ela tambem recusa e devolve os nomes encontrados, ' +
+        'para voce perguntar ao usuario qual deles. Na primeira mensagem para cada contato o usuario confirma num ' +
+        'card; depois disso, as proximas para o MESMO contato vao direto nesta conversa. Sempre devolve uma ' +
+        'explicacao do que aconteceu, inclusive quando nao envia.',
+      {
+        contato: z
+          .string()
+          .describe('Nome do contato (uma pessoa, nunca um grupo), como aparece no WhatsApp do usuario'),
+        mensagem: z.string().min(1).describe('Texto exato da mensagem a enviar')
+      },
+      async ({ contato, mensagem }) => {
+        const result = await sendWhatsAppMessage(contato, mensagem)
+        return text(result.detail)
       }
     )
   ]

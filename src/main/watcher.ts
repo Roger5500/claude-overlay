@@ -17,32 +17,55 @@ const POLL_MS = 20_000
 let timer: NodeJS.Timeout | null = null
 let available = true
 let current: string | null = null
+/** ID X11 da janela de `current` — ver `currentWindowId()`. */
+let currentId: string | null = null
 let onChange: ((title: string) => void) | null = null
 
-function readActiveTitle(): Promise<string | null> {
+function run(args: string[]): Promise<string | null> {
   return new Promise((resolve) => {
-    execFile('xdotool', ['getactivewindow', 'getwindowname'], { timeout: 2000 }, (err, stdout) => {
+    execFile('xdotool', args, { timeout: 2000 }, (err, stdout) => {
       if (err) {
         // Falha comum e benigna: nenhuma janela ativa no momento.
         if ((err as NodeJS.ErrnoException).code === 'ENOENT') available = false
         resolve(null)
         return
       }
-      const title = stdout.trim()
-      resolve(title.length > 0 ? title : null)
+      const out = stdout.trim()
+      resolve(out.length > 0 ? out : null)
     })
   })
 }
 
+/**
+ * Le o ID e o titulo da janela ativa.
+ *
+ * Sao duas chamadas em vez do `getactivewindow getwindowname` encadeado de
+ * antes porque o ID importa por si so: com ele da para agir sobre AQUELA
+ * janela especifica depois (focar, medir, clicar), em vez de torcer para que
+ * ela ainda seja a "ativa" no momento da acao — que e justamente o que nao
+ * acontece quando o usuario esta digitando no painel do overlay.
+ */
+async function readActiveWindow(): Promise<{ id: string; title: string } | null> {
+  const id = await run(['getactivewindow'])
+  if (!id) return null
+  const title = await run(['getwindowname', id])
+  if (!title) return null
+  return { id, title }
+}
+
 async function poll(): Promise<void> {
   if (!available) return
-  const title = await readActiveTitle()
-  if (!title) return
+  const active = await readActiveWindow()
+  if (!active) return
   // Ignora a propria janela do overlay.
-  if (title === 'Claude Overlay') return
-  if (title === current) return
-  current = title
-  onChange?.(title)
+  if (active.title === 'Claude Overlay') return
+  // O ID e reatribuido mesmo quando o titulo nao mudou: a mesma janela pode
+  // manter o titulo e, ainda assim, ser uma instancia nova (aba reaberta,
+  // app reiniciado), e agir sobre um ID morto falharia em silencio.
+  currentId = active.id
+  if (active.title === current) return
+  current = active.title
+  onChange?.(active.title)
 }
 
 export function startWatcher(cb: (title: string) => void): void {
@@ -63,7 +86,19 @@ export function currentTitle(): string | null {
 }
 
 /**
- * Rele o titulo agora, sem esperar o proximo poll.
+ * ID X11 da ultima janela real em foco (nunca a do overlay).
+ *
+ * E o que permite agir sobre a janela certa mesmo com o painel do overlay
+ * em foco: `xdotool getactivewindow` devolveria o proprio overlay nesse
+ * momento, e um clique calculado sobre a geometria dele cairia no lugar
+ * errado. Ver `activateAndClickAtRatio` em `xdo.ts`.
+ */
+export function currentWindowId(): string | null {
+  return currentId
+}
+
+/**
+ * Rele o titulo (e o ID) agora, sem esperar o proximo poll.
  *
  * Usado logo antes de capturar a tela: com `POLL_MS` de 20s, o titulo podia
  * estar velho e a captura acabaria mirando a janela errada.

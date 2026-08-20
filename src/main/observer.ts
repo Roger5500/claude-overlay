@@ -1,7 +1,8 @@
-import { query } from '@anthropic-ai/claude-agent-sdk'
-import { homedir } from 'node:os'
+import { normalizeContact } from '../shared/textMatch.js'
 import { rememberContext } from './askContext.js'
 import { say, canSpeak } from './creature.js'
+import { askVisionOnce, parseJsonReply } from './haikuGlance.js'
+import { canSpend } from './spendGate.js'
 import { captureActiveWindow, captureActiveWindowThumb, thumbDifference } from './vision.js'
 import { isPanelOpen } from './window.js'
 
@@ -20,14 +21,38 @@ import { isPanelOpen } from './window.js'
  * Nada disso e persistido: observacoes vivem em memoria e somem ao fechar.
  */
 
-/** Modelo das olhadas. Barato e rapido; o chat do painel segue no modelo normal. */
-const GLANCE_MODEL = 'claude-haiku-4-5-20251001'
-
 const TICK_MS = 10_000
 /** Quanto a tela precisa mudar (0..1) para valer uma olhada no modo ambiente. */
 const CHANGE_THRESHOLD = 0.06
-/** Tempo minimo entre olhadas no modo ambiente. */
-const AMBIENT_COOLDOWN_MS = 120_000
+
+/**
+ * Tempo minimo entre olhadas no modo ambiente.
+ *
+ * 15s e um valor deliberadamente agressivo, escolhido para que uma mensagem
+ * nova de WhatsApp seja notada em segundos e nao em minutos — cada olhada
+ * custa uma chamada de LLM, entao isto gasta bem mais cota do que os 120s
+ * originais. Nao usamos 10s cravado (igual ao `TICK_MS`) porque, colado no
+ * proprio tick, o cooldown deixaria de ser um freio: digitar ou rolar a tela
+ * ja passa do `CHANGE_THRESHOLD` quase todo tick, e praticamente toda batida
+ * viraria uma olhada paga.
+ *
+ * Os freios de cota continuam por cima e inalterados: `canSpend()`,
+ * `CRITICAL_UTILIZATION` e o dobro de espera acima de `HEAVY_UTILIZATION`.
+ * `OVERLAY_AMBIENT_COOLDOWN_MS` permite voltar atras sem editar codigo.
+ */
+const AMBIENT_COOLDOWN_MS = Number(process.env['OVERLAY_AMBIENT_COOLDOWN_MS'] ?? 15_000)
+
+/**
+ * Janela em que a MESMA conversa nao volta a gerar balao espontaneo.
+ *
+ * Com olhadas a cada ~15s, duas leituras seguidas da mesma tela podem
+ * resumir a mesma mensagem com palavras levemente diferentes ("pediu ajuda
+ * com o codigo" / "esta pedindo ajuda no codigo"). O fingerprint exato nao
+ * pega isso — as strings diferem — e o mascote avisaria de novo sobre algo
+ * que ja avisou. Este cooldown, por contato e independente do texto, e a
+ * rede de seguranca contra esse tipo de repeticao.
+ */
+const CHAT_NOTIFY_COOLDOWN_MS = 90_000
 /** No modo foco ele olha em ritmo fixo, sem depender de mudanca. */
 const FOCUS_INTERVAL_MS = 15_000
 const FOCUS_MAX_MS = 10 * 60_000
@@ -36,14 +61,38 @@ const FLOW_MAX_ENTRIES = 40
 
 const SYSTEM_PROMPT = `Voce e um assistente que acompanha a tela de um usuario, como um colega ao lado.
 Responda SEMPRE com um unico JSON compacto, sem markdown e sem cercas de codigo:
-{"doing":"<o que ele esta fazendo, 1 frase curta>","notable":<"algo digno de nota, como erro na tela ou travamento" ou null>,"question":<"uma pergunta curta e util para ele" ou null>,"choices":<["ate 3 respostas curtas para a pergunta"] ou null>}
+{"doing":"<o que ele esta fazendo, 1 frase curta>","notable":<"algo digno de nota, como erro na tela ou travamento" ou null>,"question":<"uma pergunta curta e util para ele" ou null>,"choices":<["ate 3 respostas curtas para a pergunta"] ou null>,"chat":<objeto ou null>}
+
+Sobre "chat": preencha SOMENTE quando a janela for claramente um app de
+mensagens (WhatsApp, Telegram, Discord, Slack, Messenger, etc.) mostrando uma
+conversa aberta com UMA PESSOA. Nesse caso devolva
+{"app":"<whatsapp, telegram, discord, etc.>","contact":"<nome de quem esta na conversa, ou null se nao der para ler>","last_message":"<resumo curto da ultima mensagem visivel>","awaiting_reply":<true se a ultima mensagem foi enviada pela OUTRA pessoa e parece esperar resposta, false caso contrario>}.
+Fora desse caso (nao e um app de chat, ou nao da para ler a conversa), use null.
+
+GRUPOS SAO IGNORADOS POR COMPLETO. Se a conversa aberta for um grupo (varios
+participantes, nome de grupo em vez de nome de pessoa, indicacao como "voce,
+Fulano e mais 3 pessoas", varias fotos de perfil sobrepostas, ou mensagens de
+remetentes diferentes identificados por nome), "chat" deve ser null. Alem
+disso, nesse caso mantenha "doing" generico (ex.: "usando o WhatsApp") e NAO
+cite o nome do grupo, os participantes nem o assunto da conversa em nenhum
+campo — este app nao acompanha grupos em circunstancia nenhuma.
 
 Sobre "question": so pergunte quando houver motivo real — um erro na tela, algo
-que parece travado, uma decisao que ele parece estar tomando, ou uma mudanca
-grande de contexto. Se ele parece estar fluindo bem, use null e fique quieto.
-Perguntar a toa e pior do que ficar calado.
+que parece travado, ou uma mudanca grande de contexto. Se ele parece estar
+fluindo bem, use null e fique quieto. Perguntar a toa e pior do que ficar
+calado. NAO preencha "question"/"notable" so por causa de uma mensagem de
+chat aguardando resposta — isso ja e tratado a parte, so a partir do campo
+"chat" (evite repetir o mesmo aviso dos dois jeitos).
 "choices" so faz sentido junto de "question"; use null quando a pergunta for aberta.
 Escreva em portugues do Brasil, informal e curto. Fale na primeira pessoa.`
+
+/** O que o observador entendeu de uma conversa de chat aberta na tela. */
+export interface ChatContext {
+  app: string
+  contact: string | null
+  lastMessage: string | null
+  awaitingReply: boolean
+}
 
 export interface Observation {
   at: number
@@ -51,6 +100,7 @@ export interface Observation {
   notable: string | null
   question: string | null
   choices: string[] | null
+  chat: ChatContext | null
 }
 
 type Mode = 'off' | 'ambient' | 'focus'
@@ -67,6 +117,43 @@ let focusUntil = 0
 let understanding: Observation | null = null
 /** Passo a passo acumulado durante o modo foco. */
 let flowLog: Observation[] = []
+
+/**
+ * Mensagem de chat aguardando resposta, ainda nao "contada" para o usuario.
+ *
+ * Existe para o painel ficar fluido sem repetir aviso: assim que uma olhada
+ * encontra um chat com `awaitingReply=true` DIFERENTE do ultimo ja avisado
+ * (por app+contato+mensagem), fica disponivel aqui uma unica vez —
+ * `takePendingChatContext()` consome e limpa. `lastSurfacedFingerprint` nao
+ * e limpo junto: e o que impede a MESMA mensagem de reaparecer a cada nova
+ * olhada so porque ninguem respondeu ainda.
+ */
+let pendingChatContext: ChatContext | null = null
+let lastSurfacedFingerprint: string | null = null
+/** Quando cada contato gerou aviso pela ultima vez — ver `CHAT_NOTIFY_COOLDOWN_MS`. */
+const lastNotifiedAt = new Map<string, number>()
+
+function chatFingerprint(chat: ChatContext): string {
+  return `${chat.app}|${chat.contact ?? ''}|${chat.lastMessage ?? ''}`
+}
+
+/** Chave por conversa (app + contato), estavel mesmo quando o resumo da mensagem varia. */
+function chatKey(chat: ChatContext): string {
+  return `${normalizeContact(chat.app)}|${normalizeContact(chat.contact ?? '')}`
+}
+
+/**
+ * Uma mensagem so vira aviso quando e nova em DOIS sentidos: o texto mudou
+ * (fingerprint) E faz tempo suficiente desde o ultimo aviso sobre aquela
+ * conversa (cooldown). O fingerprint sozinho nao basta porque o resumo vem
+ * de um modelo e varia de palavra entre olhadas; o cooldown sozinho tambem
+ * nao, porque perderia uma mensagem realmente nova chegada logo apos outra.
+ */
+function shouldNotifyAbout(chat: ChatContext, now: number): boolean {
+  if (chatFingerprint(chat) === lastSurfacedFingerprint) return false
+  const last = lastNotifiedAt.get(chatKey(chat)) ?? 0
+  return now - last >= CHAT_NOTIFY_COOLDOWN_MS
+}
 
 // ---------------------------------------------------------------------------
 // Freio de cota
@@ -88,7 +175,13 @@ function noteRateLimit(info: {
   status?: string
   utilization?: number
   resetsAt?: number
+  isUsingOverage?: boolean
+  overageInUse?: boolean
 }): void {
+  // O repasse ao portao de gasto global acontece dentro de `askVisionOnce`
+  // (`haikuGlance.ts`), que e por onde toda olhada passa — aqui so guardamos
+  // o que e especifico do observador: a pressao de cota que regula o proprio
+  // ritmo dele.
   if (typeof info.utilization === 'number') utilization = info.utilization
   if (info.status === 'rejected') {
     // Sem cota: para de observar ate a janela virar.
@@ -106,24 +199,39 @@ function ambientCooldown(): number {
 // A olhada
 // ---------------------------------------------------------------------------
 
-function parseObservation(raw: string): Observation | null {
-  // Haiku costuma devolver o JSON dentro de cercas, mesmo pedindo para nao.
-  const cleaned = raw.trim().replace(/^```(?:json)?/i, '').replace(/```$/, '').trim()
-  try {
-    const parsed = JSON.parse(cleaned) as Partial<Observation>
-    if (typeof parsed.doing !== 'string') return null
-    const choices = Array.isArray(parsed.choices)
-      ? parsed.choices.filter((c): c is string => typeof c === 'string').slice(0, 3)
-      : []
-    return {
-      at: Date.now(),
-      doing: parsed.doing,
-      notable: typeof parsed.notable === 'string' ? parsed.notable : null,
-      question: typeof parsed.question === 'string' ? parsed.question : null,
-      choices: choices.length > 0 ? choices : null
-    }
-  } catch {
-    return null
+/** Formato cru que o Haiku devolve para "chat" — chaves em snake_case, como o resto do JSON pedido no prompt. */
+interface RawChat {
+  app?: unknown
+  contact?: unknown
+  last_message?: unknown
+  awaiting_reply?: unknown
+}
+
+function parseChat(raw: unknown): ChatContext | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as RawChat
+  if (typeof r.app !== 'string') return null
+  return {
+    app: r.app,
+    contact: typeof r.contact === 'string' ? r.contact : null,
+    lastMessage: typeof r.last_message === 'string' ? r.last_message : null,
+    awaitingReply: r.awaiting_reply === true
+  }
+}
+
+function parseObservation(raw: string | null): Observation | null {
+  const parsed = parseJsonReply<Partial<Observation>>(raw)
+  if (!parsed || typeof parsed.doing !== 'string') return null
+  const choices = Array.isArray(parsed.choices)
+    ? parsed.choices.filter((c): c is string => typeof c === 'string').slice(0, 3)
+    : []
+  return {
+    at: Date.now(),
+    doing: parsed.doing,
+    notable: typeof parsed.notable === 'string' ? parsed.notable : null,
+    question: typeof parsed.question === 'string' ? parsed.question : null,
+    choices: choices.length > 0 ? choices : null,
+    chat: parseChat((parsed as { chat?: unknown }).chat)
   }
 }
 
@@ -132,58 +240,13 @@ async function glance(): Promise<Observation | null> {
   const image = await captureActiveWindow()
   if (!image) return null
 
-  async function* input(): AsyncGenerator<never, void, unknown> {
-    yield {
-      type: 'user',
-      message: {
-        role: 'user',
-        content: [
-          {
-            type: 'image',
-            source: { type: 'base64', media_type: image!.mediaType, data: image!.base64 }
-          },
-          {
-            type: 'text',
-            text: `Janela ativa: "${image!.windowTitle}". O que o usuario esta fazendo?`
-          }
-        ]
-      },
-      parent_tool_use_id: null,
-      session_id: ''
-    } as never
-  }
-
-  let text = ''
-  try {
-    for await (const m of query({
-      prompt: input(),
-      options: {
-        model: GLANCE_MODEL,
-        systemPrompt: SYSTEM_PROMPT,
-        cwd: homedir(),
-        maxTurns: 1,
-        // Sem raciocinio estendido: medido, isso cortou a latencia de 11s para
-        // 7s e os tokens de saida de 468 para 106, com a mesma qualidade para
-        // uma frase de resumo.
-        thinking: { type: 'disabled' },
-        // O observador nunca age na maquina: so olha e resume.
-        canUseTool: async () => ({ behavior: 'deny' as const, message: 'observador so observa' })
-      }
-    })) {
-      if (m.type === 'rate_limit_event') noteRateLimit(m.rate_limit_info)
-      if (m.type === 'assistant') {
-        for (const block of m.message.content ?? []) {
-          if (block.type === 'text') text += block.text
-        }
-      }
-      if (m.type === 'result') break
-    }
-  } catch (err) {
-    console.warn('[observer] olhada falhou:', err)
-    return null
-  }
-
-  return parseObservation(text)
+  const reply = await askVisionOnce(
+    image,
+    SYSTEM_PROMPT,
+    `Janela ativa: "${image.windowTitle}". O que o usuario esta fazendo?`,
+    { onRateLimit: noteRateLimit }
+  )
+  return parseObservation(reply)
 }
 
 // ---------------------------------------------------------------------------
@@ -194,9 +257,22 @@ async function glance(): Promise<Observation | null> {
 function shouldSkip(): boolean {
   if (mode === 'off') return true
   if (busy) return true
+  // O observador e o unico que gasta sozinho, sem voce pedir — entao ele e o
+  // primeiro que tem de parar quando o plano acaba. Sem isto, escolher "ficar
+  // parado" silenciaria o chat e deixaria as olhadas torrando credito por
+  // conta propria.
+  if (!canSpend()) return true
   if (Date.now() < suspendedUntil) return true
-  // Painel aberto: a janela ativa e o proprio overlay, nao ha o que observar.
-  if (isPanelOpen()) return true
+  // Painel aberto bloqueia SO o modo ambiente. A ideia original era nao
+  // comentar sobre a propria conversa do painel — mas isso tambem bloqueava
+  // o modo foco (`observar_fluxo`), que e pedido explicitamente PELO painel
+  // para olhar OUTRA janela (ex.: uma conversa de chat) enquanto voce
+  // continua conversando aqui. Bloquear o foco so por o painel estar aberto
+  // tornava exatamente esse pedido impossivel de atender — bug real, nao
+  // comportamento pretendido (a captura em si ja ignora a janela do proprio
+  // overlay, ver `watcher.ts`/`vision.ts`; nao ha razao tecnica para o modo
+  // foco esperar o painel fechar).
+  if (mode === 'ambient' && isPanelOpen()) return true
   return false
 }
 
@@ -237,8 +313,23 @@ async function tick(): Promise<void> {
     console.log(
       `[observer] ${mode} | ${observation.doing}` +
         (observation.notable ? ` | notou: ${observation.notable}` : '') +
-        (observation.question ? ` | pergunta: ${observation.question}` : '')
+        (observation.question ? ` | pergunta: ${observation.question}` : '') +
+        (observation.chat?.awaitingReply ? ` | chat aguardando resposta: ${observation.chat.contact ?? '?'}` : '')
     )
+
+    // Uma mensagem nova aguardando resposta fica disponivel para o proximo
+    // envio no painel (ver `takePendingChatContext`, consumido em ipc.ts) —
+    // so quando e de fato diferente da ultima ja avisada, para nao repetir o
+    // mesmo aviso a cada olhada enquanto ninguem responde. `newChatMessage`
+    // guarda a mesma checagem para a fala espontanea logo abaixo.
+    let newChatMessage: ChatContext | null = null
+    if (observation.chat?.awaitingReply && shouldNotifyAbout(observation.chat, Date.now())) {
+      pendingChatContext = observation.chat
+      lastSurfacedFingerprint = chatFingerprint(observation.chat)
+      lastNotifiedAt.set(chatKey(observation.chat), Date.now())
+      newChatMessage = observation.chat
+    }
+
     if (mode === 'focus') {
       flowLog.push(observation)
       if (flowLog.length > FLOW_MAX_ENTRIES) flowLog.shift()
@@ -247,6 +338,27 @@ async function tick(): Promise<void> {
     // Falar e a excecao, nao a regra: so quando ele tem algo util a dizer.
     // Sem isso ele viraria exatamente a praga que o pato era.
     if (mode !== 'ambient' || !canSpeak()) return
+
+    // Mensagem de chat nova tem prioridade sobre "notable"/"question"
+    // genericos do glance: e mais especifica e acionavel (quem mandou, quer
+    // responder ou nao), e falar isso NAO pode depender do modelo de visao
+    // lembrar de preencher "question" por conta propria — ao contrario de
+    // erro-na-tela/mudanca-de-contexto, que continuam a criterio dele, aqui
+    // o codigo decide e o `return` evita falar duas vezes na mesma olhada.
+    if (newChatMessage) {
+      const contact = newChatMessage.contact ?? 'alguém'
+      say({
+        text: `${contact} te mandou mensagem no ${newChatMessage.app}!`,
+        question: 'quer que eu te ajude a responder?',
+        choices: ['quero', 'agora não'],
+        contextId: rememberContext({
+          doing: observation.doing,
+          notable: `${contact} mandou: "${newChatMessage.lastMessage ?? '(não consegui ler o conteúdo)'}"`,
+          question: 'quer que eu te ajude a responder?'
+        })
+      })
+      return
+    }
 
     if (observation.question) {
       say({
@@ -286,6 +398,9 @@ export function setObserving(on: boolean): void {
   if (!on) {
     lastThumb = null
     focusUntil = 0
+    pendingChatContext = null
+    lastSurfacedFingerprint = null
+    lastNotifiedAt.clear()
   }
 }
 
@@ -317,6 +432,51 @@ export function isFocusing(): boolean {
 
 export function getUnderstanding(): Observation | null {
   return understanding
+}
+
+/**
+ * Le a tela AGORA — uma olhada avulsa, fora do laco de `tick()`, que nao
+ * depende do modo estar ligado nem do painel estar fechado.
+ *
+ * Existe porque esperar o observador "calhar" de notar uma mensagem nova
+ * sozinho e' o caminho passivo (bom para ser avisado), mas nao serve para
+ * "leia essa conversa e responda AGORA, quando eu pedir" — isso e' pedido
+ * ativamente, do painel, exatamente no momento em que `shouldSkip()`
+ * historicamente bloqueava tudo. Em vez de forcar esse pedido a passar pelo
+ * `tick()` (e esperar ate `TICK_MS` pela proxima batida), esta funcao tira
+ * a foto e faz a olhada na hora, de forma sincrona ao pedido.
+ *
+ * Ainda respeita o freio de cota (`canSpend()`): e' uma chamada de LLM de
+ * verdade (Haiku), so que sob pedido em vez de automatica — nao pode furar
+ * o portao de gasto so por nao vir do laco de fundo.
+ *
+ * Nao mexe em `pendingChatContext`/`lastSurfacedFingerprint`: aqueles
+ * existem para a DETECCAO automatica de mensagem nova (o balao espontaneo);
+ * misturar os dois faria uma leitura manual "consumir" o aviso de uma
+ * mensagem que o balao ainda nao tinha contado sozinho.
+ */
+export async function readChatNow(): Promise<{ observation: Observation | null; reason?: string }> {
+  if (!canSpend()) {
+    return { observation: null, reason: 'Sem cota disponível agora para olhar a tela (portão de gasto fechado).' }
+  }
+  const observation = await glance()
+  if (!observation) {
+    return { observation: null, reason: 'Não consegui capturar a janela ativa agora — nenhuma janela real em foco?' }
+  }
+  understanding = observation
+  return { observation }
+}
+
+/**
+ * Consome o contexto de chat pendente, se houver — uso unico, como
+ * `takeContext` de `askContext.ts`. Chamado ao enviar uma mensagem no painel
+ * (`ipc.ts`), para o Claude ja saber de uma mensagem esperando resposta sem
+ * o usuario precisar explicar.
+ */
+export function takePendingChatContext(): ChatContext | null {
+  const ctx = pendingChatContext
+  pendingChatContext = null
+  return ctx
 }
 
 export function getFlowLog(): Observation[] {

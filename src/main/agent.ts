@@ -8,9 +8,13 @@ import type {
   SDKMessage,
   SDKUserMessage
 } from '@anthropic-ai/claude-agent-sdk'
-import type { AgentEvent, CapturedImage, ChatMessage, ToolCall } from '../shared/ipc.js'
-import { checkAction } from './guard.js'
+import type { AgentEvent, CapturedImage, ChatMessage, PermissionRequest, ToolCall } from '../shared/ipc.js'
+import { withSignature } from '../shared/signature.js'
+import { normalizeContact } from '../shared/textMatch.js'
+import { checkAction, needsConfirmation } from './guard.js'
+import { canSpend, explainBlock, noteRateLimit } from './spendGate.js'
 import { overlayTools } from './tools.js'
+import { invalidateUsage } from './usage.js'
 
 /**
  * Modelo do chat. Sonnet: rapido e bom em tudo.
@@ -84,6 +88,64 @@ function summarizeTool(name: string, input: Record<string, unknown>): string {
   return json.length > 200 ? `${json.slice(0, 200)}...` : json
 }
 
+/** Nome da ferramenta de envio, usada em varios pontos deste arquivo. */
+const WHATSAPP_TOOL = 'mcp__overlay__enviar_mensagem_whatsapp'
+
+/**
+ * Quanto tempo um card de permissao pode ficar sem resposta antes de ser
+ * tratado como negado. Um card ignorado (painel fechado, usuario saiu da
+ * maquina) nao pode pendurar o turno do agente para sempre.
+ */
+const PERMISSION_TIMEOUT_MS = 5 * 60_000
+
+/**
+ * Chave de aprovacao por contato, ou `null` se a ferramenta nao for a de
+ * WhatsApp (as demais nunca sao lembradas — cada uma pergunta sempre).
+ *
+ * Usa o parametro `contato` cru que o proprio modelo passou, porque esta
+ * decisao acontece ANTES de a ferramenta rodar: o nome confirmado por visao
+ * (`chatLocator.ts`) so existe depois. Se o modelo escrever o mesmo contato
+ * de dois jeitos diferentes ("Roger" e depois "Roger Botelho"),
+ * `normalizeContact` ainda os separa — o pior caso e um card repetido,
+ * que e inconveniente, nao inseguro.
+ */
+function whatsappContactKey(toolName: string, input: Record<string, unknown>): string | null {
+  if (toolName !== WHATSAPP_TOOL) return null
+  const contato = input['contato']
+  if (typeof contato !== 'string') return null
+  const key = normalizeContact(contato)
+  return key.length > 0 ? key : null
+}
+
+/**
+ * Monta o card de confirmacao para uma ferramenta que exige permissao
+ * explicita (ver `guard.ts#needsConfirmation`). Um caso especifico hoje
+ * (`enviar_mensagem_whatsapp`) ganha um resumo dedicado, legivel — o
+ * fallback generico serve se um dia outra ferramenta entrar nesta lista.
+ */
+function buildPermissionRequest(toolName: string, input: Record<string, unknown>, id: string): PermissionRequest {
+  if (toolName === WHATSAPP_TOOL) {
+    const contato = typeof input['contato'] === 'string' ? input['contato'] : '(contato nao identificado)'
+    const mensagem = typeof input['mensagem'] === 'string' ? input['mensagem'] : ''
+    return {
+      id,
+      toolName,
+      title: `Mandar mensagem no WhatsApp para ${contato}?`,
+      // Com a assinatura ja incluida: o card tem que mostrar o texto EXATO
+      // que sera digitado, nunca so uma parte dele (ver `withSignature` em
+      // chatSender.ts, usado tambem no envio de verdade).
+      summary: withSignature(mensagem),
+      description: 'O Claude vai digitar e enviar isso na conversa do WhatsApp Web que estiver aberta na tela.'
+    }
+  }
+  return {
+    id,
+    toolName,
+    title: `Claude quer usar ${toolName}`,
+    summary: summarizeTool(toolName, input)
+  }
+}
+
 function textOf(content: unknown): string {
   if (typeof content === 'string') return content
   if (Array.isArray(content)) {
@@ -115,6 +177,20 @@ export class AgentSession {
   /** Pedidos de permissao aguardando resposta do usuario. */
   private pending = new Map<string, (result: PermissionResult) => void>()
 
+  /**
+   * Contatos de WhatsApp ja autorizados nesta sessao (chave normalizada por
+   * `normalizeContact`). Depois da primeira aprovacao, mensagens seguintes
+   * para o mesmo contato nao mostram o card de novo — o atrito de aprovar
+   * cada mensagem individual era o que tornava a conversa lenta.
+   *
+   * Some com `reset()` ("Nova conversa") e com o fim do processo. Negar
+   * nunca escreve aqui: negacao e "ainda nao", nao bloqueio permanente.
+   */
+  private approvedContacts = new Set<string>()
+
+  /** Fila serial dos cards de permissao — ver `confirmTool`. */
+  private permissionQueue: Promise<unknown> = Promise.resolve()
+
   private history: ChatMessage[] = []
 
   constructor(
@@ -124,6 +200,19 @@ export class AgentSession {
 
   getHistory(): ChatMessage[] {
     return this.history
+  }
+
+  /**
+   * A `Query` viva, para quem precisa dos control requests do SDK (hoje so o
+   * medidor de consumo, em `usage.ts`).
+   *
+   * Abre a sessao se ainda nao houver uma: o control request de consumo nao
+   * manda mensagem nenhuma ao modelo — nao gasta token — mas precisa de um
+   * canal aberto com a CLI para responder.
+   */
+  queryForControl(): Query | null {
+    this.ensureStarted()
+    return this.active
   }
 
   setHistory(history: ChatMessage[]): void {
@@ -144,6 +233,14 @@ export class AgentSession {
   send(text: string, image?: CapturedImage, displayText?: string): void {
     const trimmed = text.trim()
     if (!trimmed) return
+
+    // O portao de gasto fecha ANTES de qualquer coisa entrar no historico ou
+    // na fila: uma vez enviada, a requisicao ja foi cobrada de algum lugar, e
+    // o ponto todo do portao e essa cobranca nao acontecer sem a sua decisao.
+    if (!canSpend()) {
+      this.emit({ type: 'error', messageId: null, kind: 'spend', message: explainBlock() })
+      return
+    }
 
     // `displayText` existe para a resposta do balao: o modelo recebe o texto
     // completo, com o contexto do que ele observou, mas a conversa mostra so
@@ -231,7 +328,8 @@ export class AgentSession {
         // simples auto-aprovam a ferramenta inteira e curto-circuitam o gate
         // abaixo, deixando a trava sem efeito.
         //
-        // O gate e um hook `PreToolUse`, e nao `canUseTool`, por duas razoes:
+        // O gate e um hook `PreToolUse`, e nao `canUseTool`, para a esmagadora
+        // maioria das ferramentas, por duas razoes:
         //
         // 1. Ele decide sozinho, sem card de Permitir/Negar — que era o
         //    atrito que este app queria remover.
@@ -242,12 +340,32 @@ export class AgentSession {
         //
         // `permissionMode: 'bypassPermissions'` faria o item 1 e perderia o 2:
         // desliga tudo e nao sobra onde aplicar a deny-list.
+        //
+        // O `canUseTool` abaixo NAO contradiz isso: ele so e alcancado quando
+        // o proprio hook devolve `'ask'` em vez de `'allow'`/`'deny'`, o que
+        // hoje so acontece para `guard.ts#needsConfirmation`. E o caminho de
+        // permissao interativa que ficou dormente (ver o comentario em
+        // `resolvePermission` abaixo), reativado so para esse punhado de
+        // ferramentas — o resto da sessao continua 100% sem card.
         hooks: {
           PreToolUse: [
             {
               hooks: [
                 async (input) => {
                   const { tool_name, tool_input } = input as PreToolUseHookInput
+
+                  // Uma ferramenta em `guard.ts#needsConfirmation` (hoje so
+                  // enviar_mensagem_whatsapp) nunca e decidida aqui: o hook
+                  // devolve 'ask' e a SDK cai no `canUseTool` abaixo, que
+                  // reativa o card de Permitir/Negar deixado dormente no
+                  // painel. Tudo o mais continua allow/deny automatico, sem
+                  // interromper o usuario.
+                  if (needsConfirmation(tool_name)) {
+                    return {
+                      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask' }
+                    }
+                  }
+
                   const verdict = checkAction(tool_name, tool_input)
                   return {
                     hookSpecificOutput: {
@@ -260,7 +378,11 @@ export class AgentSession {
               ]
             }
           ]
-        }
+        },
+        // So e chamado para o punhado de ferramentas em CONFIRM_TOOLS (ver o
+        // hook acima) — as demais nunca chegam aqui, decididas direto pelo
+        // hook.
+        canUseTool: (toolName, input) => this.confirmTool(toolName, input)
       }
     })
 
@@ -272,20 +394,88 @@ export class AgentSession {
   // -------------------------------------------------------------------------
 
   /**
-   * O caminho de permissao interativa esta **dormente**, nao removido.
+   * Decide se uma ferramenta confirmavel pode rodar — mostrando o card ao
+   * usuario, ou pulando quando ja houve aprovacao para aquele contato nesta
+   * sessao.
    *
-   * Nada emite `permission-request` hoje: o hook `PreToolUse` decide sozinho.
-   * O que sobrou aqui (o mapa `pending`, este metodo, o card no ChatPanel e o
-   * canal de IPC) e o caminho de volta caso um dia se queira uma faixa
-   * intermediaria: o hook devolve `'ask'` em vez de `'allow'`, um
-   * `canUseTool` volta a preencher `pending`, e a UI funciona de novo sem
-   * nada de novo ser escrito.
+   * **O que a memoria de aprovacao pula, e o que ela NAO pula:** ela pula
+   * apenas a pergunta ao humano. As verificacoes por visao dentro de
+   * `chatLocator.ts` (e um grupo? e o contato certo? abriu mesmo?) rodam em
+   * TODA chamada, aprovada ou nao — a memoria nunca autoriza mandar mensagem
+   * as cegas, so evita repetir a mesma pergunta.
+   */
+  private confirmTool(toolName: string, input: Record<string, unknown>): Promise<PermissionResult> {
+    const contactKey = whatsappContactKey(toolName, input)
+    if (contactKey && this.approvedContacts.has(contactKey)) {
+      return Promise.resolve({ behavior: 'allow' })
+    }
+
+    // Cards sao serializados: o painel guarda um unico `PermissionRequest`
+    // por vez (`useAgentStream.ts`), entao dois pedidos simultaneos — algo
+    // que virou plausivel quando o modelo passou a poder mandar mensagem
+    // para dois contatos no mesmo turno — fariam o segundo sobrescrever o
+    // primeiro na tela, deixando a primeira Promise pendurada para sempre.
+    const answer = this.permissionQueue.then(() => this.askUser(toolName, input, contactKey))
+    this.permissionQueue = answer.then(
+      () => undefined,
+      () => undefined
+    )
+    return answer
+  }
+
+  /** Mostra o card e espera a resposta (ou o timeout). */
+  private askUser(
+    toolName: string,
+    input: Record<string, unknown>,
+    contactKey: string | null
+  ): Promise<PermissionResult> {
+    return new Promise<PermissionResult>((resolve) => {
+      const id = randomUUID()
+
+      // Um card ignorado nao pode pendurar o turno para sempre: sem isto, o
+      // agente ficaria esperando uma resposta que talvez nunca venha (painel
+      // fechado, usuario saiu), e a fila de cards atras dele tambem travaria.
+      const timer = setTimeout(() => {
+        const settle = this.pending.get(id)
+        if (!settle) return
+        settle({ behavior: 'deny', message: 'Sem resposta a tempo — considerei negado.' })
+      }, PERMISSION_TIMEOUT_MS)
+
+      this.pending.set(id, (result) => {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        // So aprovacao entra na memoria. Negar nao vira bloqueio permanente:
+        // e "ainda nao autorizado", e pode ser perguntado de novo depois.
+        if (result.behavior === 'allow' && contactKey) this.approvedContacts.add(contactKey)
+        this.emit({ type: 'permission-resolved', id })
+        resolve(result)
+      })
+
+      this.emit({ type: 'permission-request', request: buildPermissionRequest(toolName, input, id) })
+    })
+  }
+
+  /**
+   * O caminho de permissao interativa, reativado para o punhado de
+   * ferramentas em `guard.ts#needsConfirmation` (hoje so
+   * `enviar_mensagem_whatsapp`).
+   *
+   * Para todo o resto o hook `PreToolUse` decide sozinho, sem passar por
+   * aqui — este metodo so e chamado quando o `canUseTool` da query() (ver
+   * `ensureStarted`) populou `pending` esperando por um clique no card do
+   * ChatPanel. Ficou desenhado assim de proposito desde a primeira versao,
+   * como uma "faixa intermediaria" dormente ate a primeira ferramenta que
+   * precisasse dela: o hook devolve `'ask'` em vez de `'allow'`/`'deny'`,
+   * `canUseTool` preenche `pending`, e o resto (este metodo, o card, o canal
+   * de IPC) ja estava pronto sem precisar escrever nada novo.
    */
   resolvePermission(id: string, allow: boolean): void {
     const settle = this.pending.get(id)
     if (!settle) return
+    // O `permission-resolved` e emitido dentro do proprio `settle` (ver
+    // `askUser`), e nao aqui: assim o card tambem some da tela quando quem
+    // resolve e o timeout, nao so quando e o clique do usuario.
     settle(allow ? { behavior: 'allow' } : { behavior: 'deny', message: 'Negado pelo usuario.' })
-    this.emit({ type: 'permission-resolved', id })
   }
 
   // -------------------------------------------------------------------------
@@ -306,6 +496,20 @@ export class AgentSession {
   }
 
   private dispatch(m: SDKMessage): void {
+    // Fora do `if (!id)` abaixo de proposito: o SDK avisa que o consumo mudou
+    // tambem fora de um turno, e essa e a deixa mais confiavel para o medidor
+    // se atualizar. O numero em si nao vem daqui — vem de `usage.ts`, para
+    // nao misturar duas escalas (este evento usa fracao 0..1, a API de
+    // consumo usa 0-100); aqui so marcamos o cache como velho.
+    if (m.type === 'rate_limit_event') {
+      // `rejected` chega no instante em que um pedido e barrado — bem antes de
+      // o percentual da API de consumo refletir isso. E o gatilho mais rapido
+      // que existe para fechar o portao.
+      noteRateLimit(m.rate_limit_info)
+      invalidateUsage()
+      return
+    }
+
     const id = this.currentId
     if (!id) return
 
@@ -416,11 +620,13 @@ export class AgentSession {
   // -------------------------------------------------------------------------
 
   async cancel(): Promise<void> {
-    for (const [id, settle] of this.pending) {
+    // `settle` (definido em `askUser`) ja limpa o timeout, remove de
+    // `pending` e emite `permission-resolved` — por isso aqui nao se emite de
+    // novo nem se limpa o mapa na mao. Itera sobre uma copia porque `settle`
+    // muta `this.pending`.
+    for (const settle of [...this.pending.values()]) {
       settle({ behavior: 'deny', message: 'Cancelado pelo usuario.' })
-      this.emit({ type: 'permission-resolved', id })
     }
-    this.pending.clear()
 
     if (!this.active || !this.currentId) return
     const id = this.currentId
@@ -436,6 +642,9 @@ export class AgentSession {
   async reset(): Promise<void> {
     await this.cancel()
     this.history = []
+    // "Nova conversa" tambem zera as autorizacoes de contato: elas valem por
+    // sessao de conversa, nao para sempre.
+    this.approvedContacts.clear()
     this.queue.close()
     this.active?.close()
     this.active = null
