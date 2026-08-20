@@ -1,8 +1,10 @@
 import { withSignature } from '../shared/signature.js'
 import { locateAndOpenContact } from './chatLocator.js'
+import { ensureCdpChromium, isCdpAvailable } from './cdp.js'
 import { askVisionOnce, parseJsonReply } from './haikuGlance.js'
 import { captureActiveWindow } from './vision.js'
 import { currentWindowId } from './watcher.js'
+import { openContactViaDom, sendMessageViaDom } from './whatsappDom.js'
 import { withClickThrough } from './window.js'
 import {
   activateAndClickAtRatio,
@@ -146,6 +148,46 @@ export async function sendWhatsAppMessage(contato: string, mensagem: string): Pr
 }
 
 async function doSend(contato: string, mensagem: string): Promise<SendResult> {
+  const finalMessageForLength = withSignature(mensagem)
+  if (finalMessageForLength.length > MAX_MESSAGE_LENGTH) {
+    return {
+      sent: false,
+      detail: `A mensagem ficou grande demais (${finalMessageForLength.length} caracteres, o limite aqui e ${MAX_MESSAGE_LENGTH}). Quebre em partes menores.`
+    }
+  }
+
+  // Ritmo humano: espera o que faltar do intervalo minimo desde o ultimo
+  // envio concluido. Vale para os dois caminhos (CDP e xdotool).
+  const sinceLast = Date.now() - lastSendCompletedAt
+  if (lastSendCompletedAt > 0 && sinceLast < MIN_SEND_INTERVAL_MS) {
+    await wait(jittered(MIN_SEND_INTERVAL_MS - sinceLast, 400))
+  }
+
+  // Caminho preferido: CDP (fala com o DOM da pagina). Acha os elementos pelo
+  // proprio HTML (aria-label, role), sem coordenada heuristica nem chamada de
+  // IA, e sem depender de janela por cima / foco de X11. So esta disponivel
+  // se o Chromium subiu com --remote-debugging-port E ha uma aba do WhatsApp.
+  // Qualquer indisponibilidade cai, de forma limpa, no caminho por visao
+  // abaixo — que continua existindo exatamente como estava.
+  //
+  // Se nao ha CDP de pe, `ensureCdpChromium()` tenta subir um Chromium
+  // sozinho antes de desistir (ver cdp.ts) — o usuario nao deveria precisar
+  // lembrar de rodar o script toda vez que reinicia a maquina.
+  let cdpReady = await isCdpAvailable()
+  if (!cdpReady) {
+    const ensured = await ensureCdpChromium()
+    cdpReady = ensured.ok
+    if (!cdpReady) {
+      console.warn('[chatSender] CDP indisponivel, caindo para o caminho por visao:', ensured.detail)
+    }
+  }
+  if (cdpReady) {
+    const viaDom = await sendViaCdp(contato, mensagem)
+    if (viaDom) return viaDom
+    // `null` = o CDP sumiu no meio (aba fechada entre a checagem e o uso).
+    // Segue para o fallback por visao em vez de falhar.
+  }
+
   if (!(await isXdotoolAvailable())) {
     return {
       sent: false,
@@ -156,19 +198,6 @@ async function doSend(contato: string, mensagem: string): Promise<SendResult> {
   }
 
   const finalMessage = withSignature(mensagem)
-  if (finalMessage.length > MAX_MESSAGE_LENGTH) {
-    return {
-      sent: false,
-      detail: `A mensagem ficou grande demais (${finalMessage.length} caracteres, o limite aqui e ${MAX_MESSAGE_LENGTH}). Quebre em partes menores.`
-    }
-  }
-
-  // Ritmo humano: espera o que faltar do intervalo minimo desde o ultimo
-  // envio concluido. Na primeira mensagem da sessao isso nao espera nada.
-  const sinceLast = Date.now() - lastSendCompletedAt
-  if (lastSendCompletedAt > 0 && sinceLast < MIN_SEND_INTERVAL_MS) {
-    await wait(jittered(MIN_SEND_INTERVAL_MS - sinceLast, 400))
-  }
 
   // Toda a navegacao e verificacao de identidade acontece aqui dentro.
   const located = await locateAndOpenContact(contato)
@@ -230,6 +259,49 @@ async function doSend(contato: string, mensagem: string): Promise<SendResult> {
   }
 
   return { sent: true, detail: `Mensagem enviada para ${confirmedName} no WhatsApp: "${finalMessage}"` }
+}
+
+/**
+ * Envio inteiro pela via CDP (DOM): abre o contato, digita e envia, tudo
+ * conversando com a pagina — sem xdotool, sem clique de X11, sem chamada de
+ * IA. Devolve o `SendResult` final, ou `null` se o CDP se mostrar
+ * indisponivel no meio do caminho (aba do WhatsApp fechada entre a checagem
+ * e o uso) — nesse caso quem chama cai no fallback por visao.
+ *
+ * Recusas de negocio (grupo, ambiguo, nao encontrado, deslogado) NAO voltam
+ * `null`: sao respostas legitimas, com `detail` proprio, e devem ser
+ * entregues ao usuario em vez de reprocessadas pelo caminho antigo — tentar
+ * o fallback nesses casos so acabaria mostrando a tela de login ou abrindo a
+ * conversa errada.
+ */
+async function sendViaCdp(contato: string, mensagem: string): Promise<SendResult | null> {
+  const opened = await openContactViaDom(contato)
+
+  if (opened.status === 'no-cdp' || opened.status === 'no-whatsapp-tab') {
+    // CDP evaporou entre `isCdpAvailable()` e agora — deixa o fallback tentar.
+    return null
+  }
+  if (opened.status !== 'opened' && opened.status !== 'already-open') {
+    // is-group / ambiguous / not-found / logged-out / error: resposta final.
+    return { sent: false, detail: opened.detail }
+  }
+
+  const confirmedName = opened.contact ?? contato
+  const finalMessage = withSignature(mensagem)
+
+  if (DRY_RUN) {
+    return { sent: true, detail: `[dry-run/CDP] teria enviado para ${confirmedName}: "${finalMessage}"` }
+  }
+
+  const result = await sendMessageViaDom(finalMessage)
+  lastSendCompletedAt = Date.now()
+
+  if (result.sent) {
+    return { sent: true, detail: `Mensagem enviada para ${confirmedName} no WhatsApp: "${finalMessage}"` }
+  }
+  // Envio via DOM falhou na confirmacao. Nao caimos pro fallback aqui: o
+  // caminho por visao repetiria a digitacao e arriscaria mandar em dobro.
+  return result
 }
 
 /**
