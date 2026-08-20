@@ -20,6 +20,8 @@ export interface MoodSignals {
   panelOpen: boolean
   /** Ausencia real (mouse/teclado parados na maquina toda), vinda do main. */
   away: boolean
+  /** A cota do plano acabou: ele espera num canto ate ela voltar. */
+  outOfTokens: boolean
   /** Humor de personalidade sorteado pelo motor de comportamento, sem nada do agente rolando. */
   idleExpression: MascotMood | null
 }
@@ -39,6 +41,13 @@ export function moodFor(s: MoodSignals): MascotMood {
 
   // Problemas primeiro: precisam de atencao e nao se resolvem sozinhos.
   if (s.authError) return 'noAuth'
+
+  // Antes de `error` de proposito: sem cota, o proprio bloqueio de gasto
+  // emite um erro no painel, e a cara de `X X` vermelha diria "quebrou"
+  // quando a verdade e "acabou a cota e ele esta esperando" — que se resolve
+  // sozinho na virada da janela.
+  if (s.outOfTokens) return 'recharging'
+
   if (s.error) return 'error'
 
   // O turno esta travado esperando um clique seu — o caso mais urgente do

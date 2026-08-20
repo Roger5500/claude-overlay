@@ -2,6 +2,8 @@ import { useEffect, useRef } from 'react'
 import type { ChatMessage, PermissionRequest, ToolCall } from '../shared/ipc.js'
 import EyeIcon from './EyeIcon.js'
 import MessageInput from './MessageInput.js'
+import SpendGateCard from './SpendGateCard.js'
+import UsageMeter from './UsageMeter.js'
 
 interface Props {
   messages: ChatMessage[]
@@ -55,6 +57,9 @@ export default function ChatPanel(props: Props): React.JSX.Element {
           ✕
         </button>
       </div>
+
+      <UsageMeter />
+      <SpendGateCard />
 
       <div className="messages">
         {messages.length === 0 && !error && (

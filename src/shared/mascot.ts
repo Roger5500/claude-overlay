@@ -57,6 +57,7 @@ export type MascotMood =
   | 'held'
   | 'noAuth'
   | 'error'
+  | 'recharging'
   | 'waiting'
   | 'looking'
   | 'working'
@@ -73,6 +74,63 @@ export interface EyePair {
   left: string
   right: string
   stroke: number
+  /**
+   * Presente so na familia de blocos (ver `blockEyes`). Duas expressoes que
+   * declaram `block` sao a mesma barra em alturas diferentes, entao a troca
+   * entre elas pode ser INTERPOLADA — o renderer usa isso para nao cortar.
+   */
+  block?: BlockEye
+}
+
+/** Uma barra vertical de olho, descrita pelas pontas em vez de por um `d`. */
+export interface BlockEye {
+  top: number
+  bottom: number
+}
+
+const EYE_LEFT_X = 22
+const EYE_RIGHT_X = 78
+
+/**
+ * A barra de referencia da familia: e ela que o renderer desenha para
+ * `idle`, `thinking`, `attentive` e `held` — as outras tres sao alcancadas
+ * por `transform` (ver `blockTransform`), e nao por outro path.
+ */
+export const BLOCK_BASE: BlockEye = { top: 21, bottom: 34 }
+
+export const BLOCK_PATH = {
+  left: `M ${EYE_LEFT_X} ${BLOCK_BASE.top} V ${BLOCK_BASE.bottom}`,
+  right: `M ${EYE_RIGHT_X} ${BLOCK_BASE.top} V ${BLOCK_BASE.bottom}`
+}
+
+/**
+ * Descreve um olho de bloco pelas pontas, gerando path e `block` juntos.
+ *
+ * Escrever o `d` a mao aqui daria a chance de o path e os numeros do morph
+ * discordarem — e a discordancia so apareceria no meio de uma transicao, que
+ * e o lugar mais dificil de notar um bug de desenho.
+ */
+function blockEyes(top: number, bottom: number, stroke: number): EyePair {
+  return {
+    left: `M ${EYE_LEFT_X} ${top} V ${bottom}`,
+    right: `M ${EYE_RIGHT_X} ${top} V ${bottom}`,
+    stroke,
+    block: { top, bottom }
+  }
+}
+
+/**
+ * O `transform` que leva a barra canonica ate `eye`.
+ *
+ * So mexe em Y: escalar verticalmente uma barra vertical muda a altura sem
+ * tocar na largura (que vem do `stroke`, horizontal), entao o bloco continua
+ * com a mesma espessura durante todo o percurso.
+ */
+export function blockTransform(eye: BlockEye): string {
+  const baseHeight = BLOCK_BASE.bottom - BLOCK_BASE.top
+  const height = eye.bottom - eye.top
+  const dy = (eye.top + eye.bottom) / 2 - (BLOCK_BASE.top + BLOCK_BASE.bottom) / 2
+  return `translateY(${dy}px) scaleY(${(height / baseHeight).toFixed(4)})`
 }
 
 /**
@@ -81,21 +139,26 @@ export interface EyePair {
  *
  * Os olhos vivem entre y=20 e y=42, bem dentro do corpo (que vai ate y=64),
  * entao podem derivar e tremer sem encostar no recorte da janela.
+ *
+ * Trocar de expressao usa dois caminhos, escolhidos por `block`:
+ * dentro da familia de blocos a mudanca e interpolada (mesma barra, outra
+ * altura); entre formas diferentes ela acontece atras de uma piscada, porque
+ * um `X` e um sorriso nao tem como se corresponder ponto a ponto.
  */
 export const EYES: Record<MascotMood, EyePair> = {
   // Susto de quem foi pego no colo: blocos mais altos e um pouco mais estreitos.
-  held: { left: 'M 22 18 V 38', right: 'M 78 18 V 38', stroke: 9 },
+  held: blockEyes(18, 38, 9),
   // A cara canonica do mascote: dois blocos pretos.
   //
   // Truque de desenho usado nesta familia: um segmento vertical com traco
   // grosso e ponta reta (`butt`) vira um retangulo cheio — a largura vem do
   // `stroke`, a altura do comprimento do segmento. Assim o bloco cabe no
   // mesmo mecanismo de path das outras expressoes, sem caso especial.
-  idle: { left: 'M 22 21 V 34', right: 'M 78 21 V 34', stroke: 10 },
+  idle: blockEyes(21, 34, 10),
   // Mesmos blocos, erguidos: "olhando para cima, pensando".
-  thinking: { left: 'M 22 18 V 29', right: 'M 78 18 V 29', stroke: 10 },
+  thinking: blockEyes(18, 29, 10),
   // Mesmos blocos, mais altos: painel aberto, atencao em voce.
-  attentive: { left: 'M 22 19 V 36', right: 'M 78 19 V 36', stroke: 11 },
+  attentive: blockEyes(19, 36, 11),
   // fendas concentradas: mexendo na maquina
   working: { left: 'M 17 31 H 31', right: 'M 69 31 H 83', stroke: 8 },
   // arregalados: precisa da sua resposta
@@ -111,6 +174,11 @@ export const EYES: Record<MascotMood, EyePair> = {
   done: { left: 'M 17 36 L 24 26 L 31 36', right: 'M 69 36 L 76 26 L 83 36', stroke: 7 },
   // tracinhos baixos
   sleeping: { left: 'M 18 37 H 30', right: 'M 70 37 H 82', stroke: 6 },
+  // Esperando a cota voltar: ele dorme. Os mesmos tracinhos baixos do
+  // `sleeping` de proposito — quem conta que a espera e por token e o balao de
+  // pensamento com a moeda, nao a cara. Duas animacoes dizendo a mesma coisa
+  // ao mesmo tempo competiriam entre si.
+  recharging: { left: 'M 18 37 H 30', right: 'M 70 37 H 82', stroke: 6 },
   // `X X`
   error: {
     left: 'M 18 22 L 30 40 M 30 22 L 18 40',

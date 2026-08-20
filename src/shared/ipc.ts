@@ -32,16 +32,107 @@ export const Channels = {
 
   dismissSpeech: 'creature:dismiss-speech',
   answerSpeech: 'creature:answer-speech',
+  getUsage: 'agent:get-usage',
+  getSpendGate: 'agent:get-spend-gate',
+  decideSpend: 'agent:decide-spend',
 
   // main -> renderer (send)
   agentEvent: 'agent:event',
   panelOpenChanged: 'window:panel-open-changed',
-  creatureChanged: 'creature:changed'
+  creatureChanged: 'creature:changed',
+  usageChanged: 'agent:usage-changed',
+  spendGateChanged: 'agent:spend-gate-changed'
 } as const
+
+// ---------------------------------------------------------------------------
+// O portao de gasto: o que fazer quando a janela do plano estoura
+// ---------------------------------------------------------------------------
+
+/** Qual janela do plano acabou. */
+export type UsageWindowKind = 'session' | 'week'
+
+/**
+ * A sua decisao quando o plano acaba.
+ *
+ * `paid`  — pode continuar, sabendo que agora sai dos creditos (dinheiro).
+ * `paused` — nao manda mais nada ate a janela virar.
+ */
+export type SpendChoice = 'paid' | 'paused'
+
+export type SpendGateState =
+  /** Ha plano de sobra; nada a decidir. */
+  | 'ok'
+  /** Estourou e voce ainda nao decidiu — nada e enviado enquanto isso. */
+  | 'deciding'
+  /** Voce autorizou gastar credito ate esta janela virar. */
+  | 'allowed'
+  /** Voce escolheu parar; nada e enviado ate a janela virar. */
+  | 'blocked'
+
+export interface SpendGate {
+  state: SpendGateState
+  /** Qual janela estourou, quando alguma estourou. */
+  window: UsageWindowKind | null
+  /** Epoch ms de quando ela zera — a decisao vale so ate la. */
+  resetsAt: number | null
+  /**
+   * O servidor ja esta cobrando dos creditos neste momento.
+   *
+   * Vem do proprio SDK (`isUsingOverage`). E o unico sinal confiavel de que
+   * dinheiro de verdade esta saindo, e nao apenas de que o plano acabou.
+   */
+  spending: boolean
+}
+
+// ---------------------------------------------------------------------------
+// Consumo do plano (o mesmo dado do "Account & usage")
+// ---------------------------------------------------------------------------
+
+/**
+ * Uma janela de limite do plano.
+ *
+ * O plano de assinatura NAO e medido em tokens — nem o "Account & usage"
+ * mostra contagem de token para ele. O que existe e o percentual consumido de
+ * cada janela e quando ela zera, e e isso que da para espelhar aqui.
+ */
+export interface UsageWindow {
+  /** Percentual JA USADO da janela, 0-100. */
+  percent: number
+  /** ISO 8601 de quando a janela zera, quando o servidor informa. */
+  resetsAt: string | null
+}
+
+export interface UsageSnapshot {
+  /** 'pro', 'max', 'team'... ou `null` com chave de API / provedor terceiro. */
+  plan: string | null
+  /**
+   * `false` quando limites de plano nao se aplicam (chave de API, Bedrock,
+   * Vertex). As janelas vem nulas e a UI diz que nao ha o que medir.
+   */
+  available: boolean
+  /** Janela curta, de 5 horas — a que aperta no meio de uma sessao longa. */
+  session: UsageWindow | null
+  /** Janela de 7 dias. */
+  week: UsageWindow | null
+  /** Creditos extras ja gastos, quando habilitados na conta. */
+  extra: { used: number; currency: string } | null
+  /** Quando esta leitura foi feita (epoch ms). */
+  at: number
+}
 
 // ---------------------------------------------------------------------------
 // A criatura: movimento e fala
 // ---------------------------------------------------------------------------
+
+/**
+ * O balao de pensamento do modo de espera (a moeda girando).
+ *
+ * Quadrado e do tamanho do orb de proposito: a largura igual a `ORB_SIZE` evita
+ * ter que centrar o mascote horizontalmente na janela, o que quebraria a
+ * premissa de "canto" do `mascotOffset` em main/window.ts.
+ */
+export const THOUGHT_SIZE = 48
+export const THOUGHT_GAP = 6
 
 /** Largura do balao de fala, em px. */
 export const SPEECH_WIDTH = 232
@@ -90,6 +181,13 @@ export type Activity =
   | 'pausing'
   | 'sleeping'
   | 'speaking'
+  /**
+   * Encostado num canto esperando a cota do plano voltar.
+   *
+   * Diferente de `parked`: ele foi ate la de proposito e fica em modo de
+   * espera ate a janela virar, quando volta a passear sozinho.
+   */
+  | 'recharging'
 
 /**
  * Cacoetes de corpo: flourish curto (~1,5s) sorteado com chance baixa ao
@@ -107,6 +205,11 @@ export interface CreatureState {
   speechCorner: Corner
   /** Ausencia real do usuario (mouse/teclado parados na maquina toda). */
   away: boolean
+  /**
+   * A cota do plano acabou e ele esta (ou vai ficar) encostado num canto
+   * esperando ela voltar. Vem do portao de gasto (main/spendGate.ts).
+   */
+  outOfTokens: boolean
   /** Expressao de personalidade sorteada durante uma pausa, sem nada do agente rolando. */
   expression: MascotMood | null
   quirk: Quirk | null
@@ -206,7 +309,7 @@ export type AgentEvent =
   /** Pedido de permissao deixou de estar pendente (respondido/cancelado). */
   | { type: 'permission-resolved'; id: string }
   /** Falha do turno. `kind` distingue erro de credencial dos demais. */
-  | { type: 'error'; messageId: string | null; kind: 'auth' | 'generic'; message: string }
+  | { type: 'error'; messageId: string | null; kind: 'auth' | 'generic' | 'spend'; message: string }
   /** Turno cancelado pelo usuario. */
   | { type: 'cancelled'; messageId: string }
 
@@ -236,7 +339,15 @@ export interface OverlayApi {
   dismissSpeech(): Promise<void>
   /** Responde a pergunta do balao; o agente recebe junto o contexto que a gerou. */
   answerSpeech(contextId: string, answer: string): Promise<void>
+  /** Consumo atual do plano. `null` quando o SDK nao soube informar. */
+  getUsage(): Promise<UsageSnapshot | null>
+  /** Estado do portao de gasto (plano acabou? ja decidiu?). */
+  getSpendGate(): Promise<SpendGate>
+  /** Registra a sua decisao; vale ate a janela virar. */
+  decideSpend(choice: SpendChoice): Promise<void>
   onAgentEvent(cb: (event: AgentEvent) => void): () => void
   onPanelOpenChanged(cb: (state: PanelState) => void): () => void
   onCreatureChanged(cb: (state: CreatureState) => void): () => void
+  onUsageChanged(cb: (usage: UsageSnapshot) => void): () => void
+  onSpendGateChanged(cb: (gate: SpendGate) => void): () => void
 }

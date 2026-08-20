@@ -5,7 +5,9 @@ import {
   type ChatMessage,
   type CreatureState,
   type OverlayApi,
-  type PanelState
+  type PanelState,
+  type SpendGate,
+  type UsageSnapshot
 } from '../shared/ipc.js'
 
 /** Assina um canal main->renderer e devolve a funcao de cancelamento. */
@@ -31,9 +33,14 @@ const api: OverlayApi = {
   answerSpeech: (contextId, answer) =>
     ipcRenderer.invoke(Channels.answerSpeech, contextId, answer),
   quit: () => ipcRenderer.invoke(Channels.quit),
+  getUsage: () => ipcRenderer.invoke(Channels.getUsage) as Promise<UsageSnapshot | null>,
+  getSpendGate: () => ipcRenderer.invoke(Channels.getSpendGate) as Promise<SpendGate>,
+  decideSpend: (choice) => ipcRenderer.invoke(Channels.decideSpend, choice),
   onAgentEvent: (cb) => subscribe<AgentEvent>(Channels.agentEvent, cb),
   onPanelOpenChanged: (cb) => subscribe<PanelState>(Channels.panelOpenChanged, cb),
-  onCreatureChanged: (cb) => subscribe<CreatureState>(Channels.creatureChanged, cb)
+  onCreatureChanged: (cb) => subscribe<CreatureState>(Channels.creatureChanged, cb),
+  onUsageChanged: (cb) => subscribe<UsageSnapshot>(Channels.usageChanged, cb),
+  onSpendGateChanged: (cb) => subscribe<SpendGate>(Channels.spendGateChanged, cb)
 }
 
 contextBridge.exposeInMainWorld('overlay', api)

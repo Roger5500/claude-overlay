@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import ChatPanel from './ChatPanel.js'
 import Orb from './Orb.js'
 import SpeechBubble from './SpeechBubble.js'
+import ThoughtBubble from './ThoughtBubble.js'
 import { useAgentStream } from './hooks/useAgentStream.js'
 import { moodFor } from './mood.js'
 import { forcedMood } from './devMood.js'
@@ -13,6 +14,7 @@ const INITIAL_CREATURE: CreatureState = {
   speech: null,
   speechCorner: 'bottom-left',
   away: false,
+  outOfTokens: false,
   expression: null,
   quirk: null
 }
@@ -52,6 +54,7 @@ export default function App(): React.JSX.Element {
       // Ausencia real (mouse/teclado parados na maquina toda), vinda do main
       // via powerMonitor — nao um proxy local de atividade no overlay.
       away: creature.away,
+      outOfTokens: creature.outOfTokens,
       idleExpression: creature.expression
     })
 
@@ -59,10 +62,17 @@ export default function App(): React.JSX.Element {
     void window.overlay.setPanelOpen(!open)
   }
 
+  // O balao da moeda so existe quando ele ja chegou no canto e parou. Enquanto
+  // caminha ate la, `activity` ainda e 'walking' e a janela segue pequena —
+  // e o que evita a janela crescer no meio do trajeto.
+  const dreaming = !open && creature.activity === 'recharging' && creature.outOfTokens
+
   return (
     <div
       className="app"
-      data-layout={open ? 'panel' : creature.speech ? 'speech' : 'orb'}
+      data-layout={
+        open ? 'panel' : creature.speech ? 'speech' : dreaming ? 'thought' : 'orb'
+      }
       // O CSS empilha e alinha a caixa conforme o canto que o main escolheu,
       // para o desenho bater exatamente com a geometria da janela.
       data-corner={open ? panelCorner : creature.speechCorner}
@@ -91,6 +101,7 @@ export default function App(): React.JSX.Element {
           }
         />
       )}
+      {dreaming && <ThoughtBubble corner={creature.speechCorner} />}
       <Orb
         mood={mood}
         activity={creature.activity}

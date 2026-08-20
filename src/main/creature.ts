@@ -15,6 +15,7 @@ import {
   isVisible,
   moveMascotTo,
   setSpeechOpen,
+  setThoughtOpen,
   walkableArea
 } from './window.js'
 
@@ -89,6 +90,15 @@ let waitUntil = 0
 let speechUntil = 0
 let quirkUntil = 0
 
+/**
+ * A cota do plano acabou (ver main/spendGate.ts).
+ *
+ * Nao entra no `shouldStayPut()` de proposito: ele precisa poder ANDAR ate o
+ * canto antes de ficar parado. Quem trata isso e o `tick()`, que o manda para
+ * o canto e so entao o congela em `recharging`.
+ */
+let outOfTokens = false
+
 /** Pausado pelo usuario (menu da bandeja). */
 let paused = false
 /** O agente esta ocupado: ele para para "prestar atencao". */
@@ -103,7 +113,7 @@ function randomBetween(min: number, max: number): number {
 function notify(): void {
   const win = getWindow()
   if (!win || win.isDestroyed()) return
-  const state: CreatureState = { activity, facing, speech, speechCorner, away, expression, quirk }
+  const state: CreatureState = { activity, facing, speech, speechCorner, away, outOfTokens, expression, quirk }
   win.webContents.send(Channels.creatureChanged, state)
 }
 
@@ -133,6 +143,31 @@ function enterPausing(now: number): void {
     quirkUntil = now + QUIRK_MS
   }
   setActivity('pausing')
+}
+
+/**
+ * O canto INFERIOR mais proximo da area util.
+ *
+ * O lado (esquerda/direita) e o mais perto, para a viagem ser curta: sem cota,
+ * cada quadro de caminhada e CPU gasta a toa, e atravessar a tela inteira para
+ * "esperar" seria a pior hora de fazer isso.
+ *
+ * Mas a altura e sempre a de baixo, e isso nao e estetica: o balao de
+ * pensamento cresce ACIMA da cabeca, e num canto de cima ele nao teria folga.
+ * O clamp de `applyBounds` empurraria a janela para dentro da area util e
+ * reescreveria a ancora — o mascote desceria ~54px e ficaria la, mesmo depois
+ * de o balao fechar. Estacionar embaixo garante o espaco e evita o problema
+ * na origem. Tambem e onde um bicho dormindo naturalmente encosta.
+ */
+function nearestCorner(): { x: number; y: number } {
+  const area = walkableArea()
+  const from = getMascotPosition()
+  const left = area.x
+  const right = area.x + area.width
+  return {
+    x: Math.abs(from.x - left) <= Math.abs(from.x - right) ? left : right,
+    y: area.y + area.height
+  }
 }
 
 /**
@@ -185,6 +220,11 @@ function tick(): void {
   if (shouldStayPut()) {
     const wanted = stayPutActivity()
     if (activity !== wanted) {
+      // Saiu do modo de espera por outro motivo (painel aberto, arraste,
+      // ausencia): fecha o balao para a janela nao ficar grande fora do
+      // estado que a justifica — arrastar uma janela alta perto do topo da
+      // tela faria o clamp reescrever a ancora e deslocar o mascote.
+      if (activity === 'recharging') setThoughtOpen(false)
       target = null
       expression = null
       setActivity(wanted)
@@ -192,7 +232,23 @@ function tick(): void {
     return
   }
 
-  if (activity === 'parked' || activity === 'sleeping') {
+  // Sem cota: ele vai para o canto e fica la ate a janela do plano virar.
+  // Vem antes de tudo que faz ele passear, e depois do `shouldStayPut()` —
+  // arrastar, painel aberto e ausencia continuam mandando mais que isto.
+  if (outOfTokens) {
+    if (activity === 'recharging') return // ja chegou; espera parado
+    if (activity !== 'walking' || !target) {
+      target = nearestCorner()
+      expression = null
+      quirk = null
+      setActivity('walking')
+      return
+    }
+    // Esta a caminho: cai no bloco de caminhada abaixo, que ao chegar troca
+    // para `recharging` em vez de voltar a passear.
+  }
+
+  if (activity === 'parked' || activity === 'sleeping' || activity === 'recharging') {
     // Voltou a ter liberdade: descansa um pouco antes de sair andando.
     enterPausing(now)
     return
@@ -226,6 +282,14 @@ function tick(): void {
     if (distance <= step) {
       moveMascotTo(target.x, target.y)
       target = null
+      // Chegou no canto sem cota: para de vez, em modo de espera, ate a
+      // janela do plano virar. O balao com a moeda so abre agora, na chegada —
+      // abrir antes faria a janela crescer no meio da caminhada.
+      if (outOfTokens) {
+        speechCorner = setThoughtOpen(true)
+        setActivity('recharging')
+        return
+      }
       enterPausing(now)
       return
     }
@@ -270,7 +334,37 @@ export function stopSpeaking(): void {
 }
 
 export function canSpeak(): boolean {
-  return !shouldStayPut() && speech === null
+  // Sem cota ele fica calado: esta em modo de espera, e um comentario alegre
+  // vindo do canto da tela contradiria o que o resto da UI esta dizendo.
+  return !shouldStayPut() && !outOfTokens && speech === null
+}
+
+/**
+ * A cota do plano acabou (ou voltou).
+ *
+ * Ligando: ele larga o que estava fazendo e caminha ate o canto mais proximo,
+ * onde fica em espera. Desligando: volta a passear na hora.
+ */
+export function setOutOfTokens(value: boolean): void {
+  if (value === outOfTokens) return
+  outOfTokens = value
+  if (value) {
+    stopSpeaking()
+    target = nearestCorner()
+    expression = null
+    quirk = null
+    setActivity('walking')
+  } else {
+    // A cota voltou: fecha o balao e a janela encolhe de volta para o orb.
+    setThoughtOpen(false)
+    target = null
+    enterPausing(Date.now())
+  }
+  notify()
+}
+
+export function isOutOfTokens(): boolean {
+  return outOfTokens
 }
 
 // ---------------------------------------------------------------------------
@@ -307,7 +401,7 @@ export function setSystemAway(value: boolean): boolean {
 }
 
 export function getState(): CreatureState {
-  return { activity, facing, speech, speechCorner, away, expression, quirk }
+  return { activity, facing, speech, speechCorner, away, outOfTokens, expression, quirk }
 }
 
 export function startCreature(): void {

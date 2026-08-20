@@ -1,5 +1,19 @@
 import Store from 'electron-store'
-import type { ChatMessage } from '../shared/ipc.js'
+import type { ChatMessage, SpendChoice, UsageWindowKind } from '../shared/ipc.js'
+
+/**
+ * A sua decisao de quando o plano estourou (ver main/spendGate.ts).
+ *
+ * Guarda a janela e o horario dela de proposito: a decisao vale so para
+ * *aquela* janela. Sem isso, autorizar gasto uma vez viraria autorizacao
+ * permanente e silenciosa — exatamente o que este portao existe para evitar.
+ */
+export interface SpendDecision {
+  choice: SpendChoice
+  window: UsageWindowKind
+  /** Epoch ms de quando a janela vira; passou disso, a decisao morre. */
+  until: number | null
+}
 
 export interface OrbPosition {
   x: number
@@ -27,6 +41,8 @@ export interface StoreSchema {
    * Code, entao isso e uma escolha consciente, nunca um padrao silencioso.
    */
   observing: boolean
+  /** Decisao de gasto da janela atual do plano (ver main/spendGate.ts). */
+  spendDecision: SpendDecision | null
 }
 
 const defaults: StoreSchema = {
@@ -37,7 +53,8 @@ const defaults: StoreSchema = {
   quiet: false,
   autostart: false,
   seeScreen: true,
-  observing: false
+  observing: false,
+  spendDecision: null
 }
 
 let store: Store<StoreSchema>
@@ -93,6 +110,14 @@ export function getAutostart(): boolean {
 
 export function setAutostartPref(value: boolean): void {
   store.set('autostart', value)
+}
+
+export function getSpendDecision(): SpendDecision | null {
+  return store.get('spendDecision')
+}
+
+export function setSpendDecision(decision: SpendDecision | null): void {
+  store.set('spendDecision', decision)
 }
 
 export function getHistory(): ChatMessage[] {

@@ -2,7 +2,6 @@ import { useRef } from 'react'
 import type { Activity, Quirk } from '../shared/ipc.js'
 import {
   BODY_PATH,
-  EYES,
   LEG_HEIGHT,
   LEG_RECTS,
   LEG_TOP,
@@ -10,6 +9,7 @@ import {
   VIEW_W,
   type MascotMood
 } from '../shared/mascot.js'
+import { useMascotEyes } from './hooks/useMascotEyes.js'
 
 interface Props {
   mood: MascotMood
@@ -43,7 +43,9 @@ export default function Orb({
 }: Props): React.JSX.Element {
   const origin = useRef<{ x: number; y: number } | null>(null)
   const moved = useRef(false)
-  const eyes = EYES[mood]
+  // A cara desenhada nao e necessariamente a do humor atual: numa troca que
+  // precisa de piscada, o hook segura a anterior ate a palpebra fechar.
+  const eyes = useMascotEyes(mood)
 
   function handlePointerDown(e: React.PointerEvent<HTMLButtonElement>): void {
     if (e.button !== 0) return
@@ -91,6 +93,8 @@ export default function Orb({
       data-facing={facing}
       data-quirk={quirk ?? undefined}
       data-held={mood === 'held' || undefined}
+      data-lid={eyes.lid === 'rest' ? undefined : eyes.lid}
+      data-morph={eyes.morphing || undefined}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
@@ -117,19 +121,21 @@ export default function Orb({
           />
         ))}
         <path className="mascot-body" d={BODY_PATH} />
-        {/* Dois grupos aninhados de proposito: o de fora leva as animacoes de
-            humor (piscar, tremer) e o de dentro so o desvio do olhar, para os
-            dois nao brigarem pelo mesmo `transform`. */}
-        <g
-          className="mascot-eyes"
-          fill="none"
-          strokeWidth={eyes.stroke}
-          strokeLinecap="butt"
-          strokeLinejoin="miter"
-        >
-          <g className="mascot-gaze">
-            <path d={eyes.left} />
-            <path d={eyes.right} />
+        {/* Quatro grupos aninhados, um `transform` para cada trabalho — sem
+            isso eles se sobrescreveriam, e a ultima regra do CSS a casar
+            apagaria as outras:
+              lid   → a piscada que cobre a troca de expressao
+              eyes  → o humor (piscar, derivar, tremer)
+              gaze  → a direcao do olhar (caminhada, cacoetes)
+              shape → o morph dentro da familia de blocos */}
+        <g className="mascot-lid">
+          <g className="mascot-eyes" fill="none" strokeLinecap="butt" strokeLinejoin="miter">
+            <g className="mascot-gaze">
+              <g className="mascot-shape" style={{ transform: eyes.transform }}>
+                <path d={eyes.left} strokeWidth={eyes.stroke} />
+                <path d={eyes.right} strokeWidth={eyes.stroke} />
+              </g>
+            </g>
           </g>
         </g>
       </svg>
