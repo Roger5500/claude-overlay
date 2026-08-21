@@ -3,6 +3,7 @@ import { syncAutostart } from './autostart.js'
 import { rememberContext } from './askContext.js'
 import { commentFor, questionFor } from './comments.js'
 import { canSpeak, say, setPaused, setSystemAway, startCreature, stopCreature } from './creature.js'
+import { initFileLogging } from './logger.js'
 import {
   disposeAgent,
   flushHistory,
@@ -116,6 +117,10 @@ function pollAway(): void {
     scheduleSpeech(nextSpeakDelay())
   }
 }
+
+// Antes de qualquer outra coisa do main: sem isto, tudo que os modulos
+// logam no boot se perde quando o app sobe pelo autostart (sem terminal).
+initFileLogging()
 
 // X11: transparencia depende de compositor.
 app.commandLine.appendSwitch('enable-transparent-visuals')
