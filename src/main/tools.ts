@@ -2,6 +2,9 @@ import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
 import { sendWhatsAppMessage } from './chatSender.js'
 import { getFlowLog, getUnderstanding, isFocusing, readChatNow, startFocus, stopFocus } from './observer.js'
+import { actOnScreen } from './screenActor.js'
+import { canSpend } from './spendGate.js'
+import { captureActiveWindow, captureFullScreen, liveImageFraming } from './vision.js'
 
 /**
  * Ferramentas que o proprio Claude chama durante a conversa.
@@ -34,19 +37,28 @@ export const overlayTools = createSdkMcpServer({
   version: '1.0.0',
   instructions:
     'Ferramentas do Claude Overlay, que roda como um mascote na tela do usuario e ' +
-    'consegue observar a janela ativa dele. Use `observar_fluxo` quando o usuario ' +
+    'consegue observar a janela ativa dele. Use `ver_tela` PROATIVAMENTE, antes de ' +
+    'responder, sempre que entender a tela ajudaria a responder ou agir melhor — nao ' +
+    'espere o usuario ligar o botao-olho nem pedir um print explicitamente; se voce ja ' +
+    'tem uma imagem atual desta conversa (anexada na mensagem dele), nao precisa tirar ' +
+    'outra. Use `observar_fluxo` quando o usuario ' +
     'pedir para voce acompanhar, ver ou entender algo que ele vai fazer na tela ' +
     '(ex.: "veja esse fluxo", "acompanha o que eu vou fazer"). Depois use ' +
     '`ler_observacoes` para saber o que aconteceu. Use `ler_conversa_agora` sempre ' +
     'que o usuario pedir para voce ler, ver ou responder uma conversa de chat ' +
     '(WhatsApp, Telegram, etc.) que ja esta aberta na tela dele AGORA — funciona na ' +
     'hora, mesmo sem nenhum aviso espontaneo ter aparecido, e mesmo com o observador ' +
-    'desligado; NAO use `observar_fluxo` para isso (aquele e para acompanhar um fluxo ' +
-    'que vai acontecer, nao para ler algo que ja esta na tela). Para responder alguem, use ' +
-    '`enviar_mensagem_whatsapp`: ela abre a conversa do contato sozinha se precisar, confere ' +
-    'por visao que abriu a pessoa certa, e pede confirmacao do usuario na primeira mensagem ' +
-    'para cada contato. GRUPOS estao fora do escopo deste app: nunca sao lidos nem respondidos, ' +
-    'nem quando o usuario pede explicitamente.',
+    'desligado; NAO use `observar_fluxo` nem `ver_tela` para isso (aquele e para acompanhar ' +
+    'um fluxo que vai acontecer, e `ver_tela` nao sabe ler conversa estruturada, so mostrar ' +
+    'a imagem). Para responder alguem, use ' +
+    '`enviar_mensagem_whatsapp`: ela abre a conversa do contato sozinha se precisar (por nome, ou ' +
+    'por numero de telefone se a busca por nome nao achar ninguem), confere por visao que abriu a ' +
+    'pessoa certa, e manda direto — sem card, entao o texto de `mensagem` tem que ser exatamente ' +
+    'o combinado. GRUPOS estao fora do escopo deste app: nunca sao lidos nem respondidos, ' +
+    'nem quando o usuario pede explicitamente. Use `agir_na_tela` quando o usuario pedir para ' +
+    'voce clicar em algo ou preencher algo na tela dele, em QUALQUER app (nao so WhatsApp) — ' +
+    'descreva o alvo o mais especifico possivel; ela mesma olha a tela antes de agir e recusa ' +
+    'clicar se nao achar o alvo com confianca.',
   tools: [
     tool(
       'observar_fluxo',
@@ -112,6 +124,42 @@ export const overlayTools = createSdkMcpServer({
       }
     ),
     tool(
+      'ver_tela',
+      'Tira uma captura de tela AGORA e devolve a imagem para voce mesmo interpretar, com o ' +
+        'contexto desta conversa. Use sempre que responder ou agir depender de ver o que esta na ' +
+        'tela do usuario e voce ainda nao tiver uma imagem atual (a mensagem dele nao veio com ' +
+        'captura, ou a ultima que voce viu pode estar desatualizada). Por padrao captura so a ' +
+        'janela ativa dele. Passe tela_cheia:true somente quando o pedido exigir ver algo FORA da ' +
+        'janela em foco — outro monitor, outra janela, comparar duas coisas ao mesmo tempo. Isto e ' +
+        'so para OLHAR: nao serve para embasar um clique de `agir_na_tela`, que so age na janela ativa.',
+      {
+        tela_cheia: z
+          .boolean()
+          .optional()
+          .describe('true para capturar o monitor inteiro em vez de so a janela ativa. Default false.')
+      },
+      async ({ tela_cheia }) => {
+        if (!canSpend()) {
+          return text('Sem cota disponível agora para tirar uma captura de tela.')
+        }
+        const image = tela_cheia ? await captureFullScreen() : await captureActiveWindow()
+        if (!image) {
+          return text(
+            tela_cheia
+              ? 'Não consegui capturar a tela cheia agora.'
+              : 'Não consegui capturar a janela ativa agora (pode não haver nenhuma identificada).'
+          )
+        }
+        const origin = tela_cheia ? image.windowTitle : `janela ativa ("${image.windowTitle}")`
+        return {
+          content: [
+            { type: 'image' as const, data: image.base64, mimeType: image.mediaType },
+            { type: 'text' as const, text: `[${liveImageFraming(origin)}]` }
+          ]
+        }
+      }
+    ),
+    tool(
       'ler_conversa_agora',
       'Tira uma foto da tela NESTE INSTANTE e le a conversa de chat (WhatsApp, Telegram, Discord etc.) que ' +
         'estiver aberta — quem esta nela e a ultima mensagem visivel. Funciona a qualquer momento, sob pedido: ' +
@@ -139,22 +187,48 @@ export const overlayTools = createSdkMcpServer({
     ),
     tool(
       'enviar_mensagem_whatsapp',
-      'Manda uma mensagem de texto para um contato no WhatsApp Web, em nome do usuario. Se a conversa com esse ' +
-        'contato ainda nao estiver aberta, a propria ferramenta procura pelo nome e abre — conferindo por uma ' +
-        'olhada na tela que abriu a pessoa certa antes de digitar qualquer coisa. O WhatsApp Web precisa estar ' +
-        'aberto na janela ativa. Nunca manda para GRUPO: se o nome corresponder a um grupo, a ferramenta recusa. ' +
-        'Se o nome for ambiguo (varios contatos parecidos), ela tambem recusa e devolve os nomes encontrados, ' +
-        'para voce perguntar ao usuario qual deles. Na primeira mensagem para cada contato o usuario confirma num ' +
-        'card; depois disso, as proximas para o MESMO contato vao direto nesta conversa. Sempre devolve uma ' +
-        'explicacao do que aconteceu, inclusive quando nao envia.',
+      'Manda uma mensagem de texto para um contato no WhatsApp Web, em nome do usuario — direto, sem pedir ' +
+        'confirmacao (o texto de `mensagem` tem que ser exatamente o combinado, porque nao ha mais nenhuma tela ' +
+        'mostrando antes de sair). Se a conversa com esse contato ainda nao estiver aberta, a propria ferramenta ' +
+        'procura pelo nome e abre — conferindo por uma olhada na tela que abriu a pessoa certa antes de digitar ' +
+        'qualquer coisa. O WhatsApp Web precisa estar aberto na janela ativa. Nunca manda para GRUPO: se o nome ' +
+        'corresponder a um grupo, a ferramenta recusa. Se o nome for ambiguo (varios contatos parecidos) ou a ' +
+        'busca nao achar ninguem, ela recusa e devolve o que encontrou, para voce perguntar ao usuario qual e o ' +
+        'certo — se ele responder com um numero de telefone (com DDD), chame a ferramenta de novo passando o ' +
+        'numero em `contato` no lugar do nome: ela pula a busca e abre a conversa direto por esse numero. Sempre ' +
+        'devolve uma explicacao do que aconteceu, inclusive quando nao envia.',
       {
         contato: z
           .string()
-          .describe('Nome do contato (uma pessoa, nunca um grupo), como aparece no WhatsApp do usuario'),
+          .describe(
+            'Nome do contato (uma pessoa, nunca um grupo) como aparece no WhatsApp do usuario, OU um numero de ' +
+              'telefone com DDD (majoritariamente digitos) quando a busca por nome nao achou o contato'
+          ),
         mensagem: z.string().min(1).describe('Texto exato da mensagem a enviar')
       },
       async ({ contato, mensagem }) => {
         const result = await sendWhatsAppMessage(contato, mensagem)
+        return text(result.detail)
+      }
+    ),
+    tool(
+      'agir_na_tela',
+      'Clica num elemento da tela (e opcionalmente digita algo depois), na janela ativa. Descreva o ' +
+        'alvo em linguagem natural, o mais especifico possivel (ex.: "o botao azul Salvar no canto ' +
+        'superior direito", nao so "Salvar"). A ferramenta olha a tela antes de agir e RECUSA clicar ' +
+        'se nao achar o alvo com confianca — nunca clica as cegas. Depois de agir, ela olha de novo ' +
+        'para confirmar que o efeito esperado aconteceu, e conta o resultado. So funciona na janela ' +
+        'ativa (nao em outro monitor); se o alvo estiver fora dela, peca ao usuario para trazer a ' +
+        'janela certa para frente, ou use `ver_tela` com tela_cheia para confirmar onde ele esta ' +
+        'antes de orientar. Recusa por seguranca alvos que pareçam irreversíveis (excluir conta, ' +
+        'confirmar pagamento, etc.) — nesses casos, peca para o usuario fazer na mao.',
+      {
+        alvo: z.string().min(1).describe('Descricao especifica do elemento a clicar, como aparece na tela'),
+        digitar: z.string().optional().describe('Texto a digitar depois de clicar, se houver'),
+        tecla_apos: z.string().optional().describe('Tecla a apertar depois de digitar (ou do clique), ex: "Return"')
+      },
+      async ({ alvo, digitar, tecla_apos }) => {
+        const result = await actOnScreen({ alvo, digitar, teclaApos: tecla_apos })
         return text(result.detail)
       }
     )

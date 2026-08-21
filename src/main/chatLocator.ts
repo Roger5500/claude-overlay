@@ -1,5 +1,7 @@
+import { shell } from 'electron'
 import { namesLikelyMatch } from '../shared/textMatch.js'
 import { askVisionOnce, parseJsonReply } from './haikuGlance.js'
+import { locateOnScreen } from './screenLocate.js'
 import { canSpend } from './spendGate.js'
 import { captureActiveWindow } from './vision.js'
 import { currentWindowId } from './watcher.js'
@@ -24,34 +26,69 @@ import { activateAndClickAtRatio, pressKey, typeLine, wait } from './xdo.js'
  * em dois pontos independentes (na leitura dos resultados de busca e de novo
  * depois de abrir), de proposito redundante.
  *
- * **Heuristicas nao validadas**: as fracoes de tela abaixo (onde fica a
- * lupa, onde fica a primeira linha de resultado) seguem o mesmo padrao do
- * `COMPOSE_X_RATIO`/`COMPOSE_Y_RATIO` de `chatSender.ts` e tem a mesma
- * ressalva — foram estimadas a partir do layout padrao do WhatsApp Web, nao
- * medidas contra uma sessao real. Calibre com um print antes de confiar
- * nelas (ver `OVERLAY_WHATSAPP_DRY_RUN=1` em `xdo.ts`, que loga cada clique
- * sem executar).
+ * **Clique na busca: por visao, nao por coordenada fixa.** Ate esta versao,
+ * o clique na lupa usava uma fracao de tela fixa (`SEARCH_ICON_X_RATIO`
+ * antigo) — e uma falha real, ao vivo, mostrou por que isso nao presta:
+ * numa janela de navegador com barra de favoritos visivel, a caixa de busca
+ * do WhatsApp Web nao fica onde a fracao assumia, o clique caia em outro
+ * lugar da tela, e a busca nunca era digitada. Agora `locateOnScreen`
+ * (`screenLocate.ts`) pergunta ao modelo de visao onde esta a caixa de
+ * busca a CADA chamada — se adapta ao layout de verdade em vez de assumir
+ * um. `SEARCH_RESULT_X_RATIO`/`Y_RATIO` abaixo continuam fixos por enquanto:
+ * nenhum teste ao vivo provou que eles tambem erram, so a lupa. Se o mesmo
+ * sintoma aparecer neles, a mesma correcao se aplica.
  */
 
 // --- Heuristicas de layout (fracao da janela ativa) -------------------------
-
-/**
- * Icone de lupa/busca: fica no topo da coluna esquerda (lista de conversas),
- * na mesma faixa horizontal do icone de "nova conversa" e do menu de tres
- * pontos.
- */
-const SEARCH_ICON_X_RATIO = 0.07
-const SEARCH_ICON_Y_RATIO = 0.065
 
 /** Primeira linha de resultado da busca, logo abaixo da barra de pesquisa. */
 const SEARCH_RESULT_FIRST_Y_RATIO = 0.145
 /** Meio horizontal da linha: evita o avatar (esquerda) e o badge de nao-lido (direita). */
 const SEARCH_RESULT_X_RATIO = 0.2
 
-/** Tempo para os resultados renderizarem depois de digitar o nome. */
+/**
+ * Tempo para os resultados renderizarem depois de digitar o nome.
+ *
+ * 600ms medido originalmente; na pratica, com a lista de conversas grande
+ * ou a maquina sob carga, o WhatsApp Web as vezes ainda esta renderizando
+ * (spinner/lista parcial) quando a captura acontece — a leitura por visao
+ * falha em interpretar aquilo como JSON, e o fluxo aborta sem tentar de novo.
+ * `RETRY_SETTLE_EXTRA_MS` da mais folga numa segunda tentativa antes de
+ * desistir de vez (ver o retry em torno de `askVisionOnce` mais abaixo).
+ */
 const SEARCH_DEBOUNCE_MS = 600
+/** Espera extra da segunda tentativa, quando a primeira leitura falha. */
+const RETRY_SETTLE_EXTRA_MS = 900
 /** Tempo para a conversa abrir depois de clicar no resultado. */
 const OPEN_CHAT_SETTLE_MS = 400
+/** Confianca minima para confiar na localizacao por visao da caixa de busca. */
+const SEARCH_BOX_CONFIDENCE = 0.6
+/**
+ * Descricao enviada ao modelo de visao para achar a caixa de busca.
+ *
+ * Falha real ao vivo: com a descricao generica ("caixa de busca do WhatsApp
+ * Web, no topo"), o modelo confundiu a BARRA DE ENDERECO do navegador com a
+ * busca do WhatsApp — digitou o nome do contato ali, e o Chromium tratou
+ * como pesquisa no Google. A descricao precisa dizer explicitamente o que
+ * NAO e, porque as duas coisas realmente se parecem (um campo de texto
+ * horizontal perto do topo da janela).
+ */
+const SEARCH_BOX_TARGET =
+  'a caixa de busca DENTRO do aplicativo WhatsApp Web — o campo com o texto ' +
+  '"Pesquisar ou começar uma nova conversa" (ou so um icone de lupa), que fica ' +
+  'ABAIXO do cabecalho "WhatsApp" e ACIMA da lista de conversas, na coluna da ' +
+  'ESQUERDA da pagina. NAO e a barra de enderecos/URL do navegador (aquela fica ' +
+  'FORA da pagina, e mostra um endereco tipo "web.whatsapp.com" com icones de ' +
+  'aba ao redor) — se so achar a barra de enderecos, responda found:false.'
+/** Tempo para o WhatsApp Web carregar depois de abrir um link direto por numero. */
+const OPEN_BY_NUMBER_SETTLE_MS = 3000
+
+/** Contato parece um numero de telefone (majoritariamente digitos) em vez de um nome. */
+const PHONE_LIKE = /^\+?[\d\s()-]{8,}$/
+
+function digitsOnly(raw: string): string {
+  return raw.replace(/\D/g, '')
+}
 
 // --- Contrato --------------------------------------------------------------
 
@@ -174,6 +211,15 @@ export async function locateAndOpenContact(contato: string): Promise<LocateResul
     )
   }
 
+  // Numero de telefone em vez de nome: pula a busca inteira (que depende de
+  // achar o contato pelo nome numa lista) e abre a conversa direto por link —
+  // util quando a busca por nome nao achou ninguem e o usuario forneceu o
+  // numero como alternativa.
+  const trimmed = contato.trim()
+  if (PHONE_LIKE.test(trimmed)) {
+    return openByPhoneNumber(digitsOnly(trimmed))
+  }
+
   // --- 1. Que tela e essa? -------------------------------------------------
   const first = await captureActiveWindow()
   if (!first) {
@@ -211,7 +257,30 @@ export async function locateAndOpenContact(contato: string): Promise<LocateResul
     return ok('error', 'Nao consegui identificar a janela do WhatsApp para agir nela — abortei sem clicar.')
   }
 
-  if (!(await clickOnChat(windowId, SEARCH_ICON_X_RATIO, SEARCH_ICON_Y_RATIO, 'clicar na busca'))) {
+  // Reusa `first` (mesma tela, nada mudou ainda) em vez de tirar outro
+  // print so pra localizar a busca.
+  const searchBox = await locateOnScreen(first, SEARCH_BOX_TARGET, SEARCH_BOX_CONFIDENCE)
+  if (!searchBox.found) {
+    return ok(
+      'error',
+      'Nao consegui localizar a caixa de busca do WhatsApp na tela — abortei antes de clicar em qualquer coisa.' +
+        (searchBox.reason !== 'unreadable' && searchBox.description ? ` O que vi: ${searchBox.description}` : '')
+    )
+  }
+  // Limite de sanidade barato, sem depender so do modelo: a lista de
+  // conversas (e a busca dentro dela) SEMPRE fica na metade esquerda da
+  // janela no WhatsApp Web. Um xRatio alem disso e sinal forte de que a
+  // visao confundiu com outra coisa (ja aconteceu ao vivo: a barra de
+  // enderecos do navegador, digitar la virou busca no Google em vez de
+  // busca de contato) — aborta antes de clicar em vez de arriscar.
+  if (searchBox.xRatio > 0.5) {
+    return ok(
+      'error',
+      'A localizacao da busca voltou um ponto fora da coluna de conversas (provavel confusao com outro elemento ' +
+        'da tela, como a barra de enderecos do navegador) — abortei por seguranca antes de clicar.'
+    )
+  }
+  if (!(await clickOnChat(windowId, searchBox.xRatio, searchBox.yRatio, 'clicar na busca'))) {
     return ok('error', 'Nao consegui clicar na caixa de busca do WhatsApp (xdotool ausente ou janela sumiu?).')
   }
   // Limpa qualquer busca anterior antes de digitar a nova.
@@ -222,18 +291,30 @@ export async function locateAndOpenContact(contato: string): Promise<LocateResul
   }
   await wait(SEARCH_DEBOUNCE_MS)
 
-  const afterSearch = await captureActiveWindow()
-  if (!afterSearch) {
-    await pressKey('Escape', 'fechar busca')
-    return ok('error', 'Nao consegui capturar a tela depois da busca.')
-  }
+  // Uma tentativa, e — se a leitura falhar — mais uma com folga extra antes
+  // de desistir: e o caso comum de pegar a lista de resultados ainda
+  // renderizando (spinner, lista parcial), que confunde a leitura por visao
+  // mas se resolve sozinho num instante a mais (ver `RETRY_SETTLE_EXTRA_MS`).
+  let results: SearchResultsReply | null = null
+  for (let attempt = 0; attempt < 2 && !results; attempt++) {
+    if (attempt > 0) await wait(RETRY_SETTLE_EXTRA_MS)
 
-  const results = parseJsonReply<SearchResultsReply>(
-    await askVisionOnce(afterSearch, PROMPT_SEARCH_RESULTS, `Busquei por "${contato}". O que apareceu?`)
-  )
+    const afterSearch = await captureActiveWindow()
+    if (!afterSearch) {
+      await pressKey('Escape', 'fechar busca')
+      return ok('error', 'Nao consegui capturar a tela depois da busca.')
+    }
+
+    results = parseJsonReply<SearchResultsReply>(
+      await askVisionOnce(afterSearch, PROMPT_SEARCH_RESULTS, `Busquei por "${contato}". O que apareceu?`)
+    )
+  }
   if (!results) {
     await pressKey('Escape', 'fechar busca')
-    return ok('error', 'Nao consegui interpretar os resultados da busca — abortei sem clicar em nada.')
+    return ok(
+      'error',
+      'Nao consegui interpretar os resultados da busca (tentei duas vezes) — abortei sem clicar em nada.'
+    )
   }
 
   const rows = parseSearchRows(results.results)
@@ -289,16 +370,27 @@ export async function locateAndOpenContact(contato: string): Promise<LocateResul
   }
   await wait(OPEN_CHAT_SETTLE_MS)
 
-  const afterOpen = await captureActiveWindow()
-  if (!afterOpen) {
-    return ok('error', 'Cliquei no contato, mas nao consegui capturar a tela para confirmar que abriu o certo.')
-  }
+  // Mesmo padrao de retry da leitura dos resultados de busca: a conversa as
+  // vezes ainda esta renderizando (nome/avatar/caixa de digitar aparecendo)
+  // quando a primeira captura acontece.
+  let confirm: OpenedContactReply | null = null
+  for (let attempt = 0; attempt < 2 && !confirm; attempt++) {
+    if (attempt > 0) await wait(RETRY_SETTLE_EXTRA_MS)
 
-  const confirm = parseJsonReply<OpenedContactReply>(
-    await askVisionOnce(afterOpen, PROMPT_OPENED_CONTACT, `Eu queria abrir a conversa com "${contato}". Abriu o que?`)
-  )
+    const afterOpen = await captureActiveWindow()
+    if (!afterOpen) {
+      return ok('error', 'Cliquei no contato, mas nao consegui capturar a tela para confirmar que abriu o certo.')
+    }
+
+    confirm = parseJsonReply<OpenedContactReply>(
+      await askVisionOnce(afterOpen, PROMPT_OPENED_CONTACT, `Eu queria abrir a conversa com "${contato}". Abriu o que?`)
+    )
+  }
   if (!confirm) {
-    return ok('error', 'Abri algo, mas nao consegui confirmar com quem — nao vou digitar nada sem ter certeza.')
+    return ok(
+      'error',
+      'Abri algo, mas nao consegui confirmar com quem (tentei duas vezes) — nao vou digitar nada sem ter certeza.'
+    )
   }
 
   if (confirm.isGroup === true) {
@@ -321,4 +413,65 @@ export async function locateAndOpenContact(contato: string): Promise<LocateResul
   }
 
   return ok('opened', `Abri a conversa com ${confirmedName}.`, { contact: confirmedName })
+}
+
+/**
+ * Abre a conversa de um numero direto, por link, pulando a busca por nome
+ * inteira — caminho pensado para quando o usuario ja tentou pelo nome, a
+ * busca nao achou ninguem, e ele forneceu o numero como alternativa.
+ *
+ * `web.whatsapp.com/send?phone=` e o link direto do proprio WhatsApp Web
+ * pra abrir uma conversa por numero, sem passar pela caixa de busca — nao
+ * tem geometria nenhuma pra acertar. `shell.openExternal` (o mesmo
+ * mecanismo que `window.ts` usa pra links clicados no painel) delega ao
+ * navegador padrao do sistema; na pratica, se esse navegador ja for o
+ * mesmo Chromium com o WhatsApp Web logado, ele reusa a janela existente
+ * numa aba nova, mantendo a sessao. Se for outro navegador (ou nenhum
+ * logado), a confirmacao abaixo pega isso — nunca digita as cegas.
+ */
+async function openByPhoneNumber(digits: string): Promise<LocateResult> {
+  if (digits.length < 8) {
+    return ok('error', `"${digits}" nao parece um numero de telefone valido (poucos digitos).`)
+  }
+
+  try {
+    await shell.openExternal(`https://web.whatsapp.com/send?phone=${digits}`)
+  } catch (err) {
+    return ok(
+      'error',
+      `Nao consegui abrir o link direto para o numero ${digits}: ${err instanceof Error ? err.message : String(err)}`
+    )
+  }
+  await wait(OPEN_BY_NUMBER_SETTLE_MS)
+
+  const afterOpen = await captureActiveWindow()
+  if (!afterOpen) {
+    return ok('error', 'Abri o link do numero, mas nao consegui capturar a tela para confirmar que carregou certo.')
+  }
+
+  const confirm = parseJsonReply<OpenedContactReply>(
+    await askVisionOnce(
+      afterOpen,
+      PROMPT_OPENED_CONTACT,
+      `Abri um link direto do WhatsApp Web para o numero ${digits}. Abriu o que?`
+    )
+  )
+  if (!confirm) {
+    return ok('error', 'Abri o link do numero, mas nao consegui confirmar o que apareceu — nao vou digitar as cegas.')
+  }
+  if (confirm.isGroup === true) {
+    return ok('is-group', 'O link abriu uma conversa em grupo, e eu nao leio nem respondo grupos.')
+  }
+  if (confirm.chatOpen !== true || confirm.composeBoxVisible !== true) {
+    return ok(
+      'error',
+      `Abri o link do numero ${digits}, mas a conversa nao carregou como esperado (numero invalido, sem WhatsApp, ` +
+        'ou o link abriu noutro navegador sem a sessao logada) — abortei por seguranca.'
+    )
+  }
+
+  const confirmedName = typeof confirm.contactName === 'string' ? confirm.contactName : null
+  return ok('opened', `Abri a conversa do numero ${digits}${confirmedName ? ` (${confirmedName})` : ''}.`, {
+    contact: confirmedName ?? digits
+  })
 }

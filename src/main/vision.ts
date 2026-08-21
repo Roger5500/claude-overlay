@@ -1,18 +1,24 @@
-import { desktopCapturer } from 'electron'
+import { desktopCapturer, screen } from 'electron'
 import type { DesktopCapturerSource } from 'electron'
 import type { CapturedImage } from '../shared/ipc.js'
 import { currentWindowId, refreshNow } from './watcher.js'
 
 /**
- * Captura da janela ativa, para o mascote poder ver o que voce esta fazendo.
+ * Captura de tela, para o mascote poder ver o que voce esta fazendo.
  *
  * Regras que moldam este arquivo:
- * - **So a janela ativa**, nunca o monitor inteiro. Se nao der para achar a
- *   janela, a mensagem vai sem imagem — jamais cair para a tela toda, que
- *   capturaria coisa que o usuario nao pediu para enviar.
+ * - **Por padrao, so a janela ativa**, nunca o monitor inteiro. Se nao der
+ *   para achar a janela, a mensagem vai sem imagem — jamais cair para a tela
+ *   toda sem pedido explicito.
+ * - **Tela cheia e excecao deliberada, sob demanda.** `captureFullScreen()`
+ *   existe para quando o pedido exige ver algo fora da janela em foco (outro
+ *   monitor, outra janela) — so e chamada quando o proprio agente decide
+ *   (`ver_tela` com `tela_cheia:true` em `tools.ts`), nunca automaticamente.
  * - **Nada em disco.** O JPEG vive em memoria ate virar a chamada do agente.
- * - So roda quando voce manda uma mensagem no painel. Nao existe captura
- *   periodica em lugar nenhum.
+ * - So roda sob pedido: mensagem do painel com o botao-olho ligado, ou a
+ *   tool `ver_tela` chamada pelo proprio modelo. Nao existe captura
+ *   periodica em lugar nenhum (o observador em `observer.ts` usa a mesma
+ *   `captureActiveWindow`, mas so dispara com mudanca de tela detectada).
  */
 
 /** Tamanho pedido ao capturador; o Electron preserva a proporcao dentro desta caixa. */
@@ -88,6 +94,75 @@ export function thumbDifference(a: Buffer | null, b: Buffer | null): number {
   let total = 0
   for (let i = 0; i < a.length; i++) total += Math.abs(a[i]! - b[i]!)
   return total / (a.length * 255)
+}
+
+/**
+ * Frase de enquadramento que acompanha toda imagem ao vivo enviada ao
+ * modelo principal (Sonnet) — seja anexada a uma mensagem do painel
+ * (`agent.ts#send`), seja devolvida pela tool `ver_tela` (`tools.ts`).
+ *
+ * Existe extraida aqui porque sem ela, medido na pratica, o modelo responde
+ * com ressalva ("nao estou vendo sua tela, so uma imagem anexada") — e as
+ * duas chamadas precisam dizer exatamente a mesma coisa, ou o
+ * comportamento diverge dependendo de qual caminho trouxe a imagem.
+ *
+ * `origin` descreve de onde veio a captura, ex.: `janela ativa ("VS
+ * Code")` ou `tela cheia (monitor 1)`.
+ */
+export function liveImageFraming(origin: string): string {
+  return (
+    `Esta imagem e uma captura ao vivo da ${origin}, tirada neste instante. ` +
+    `Trate-a como "o que o usuario esta vendo agora" e responda com naturalidade ` +
+    `sobre ela, sem ressalvas sobre nao ter acesso a tela.`
+  )
+}
+
+/**
+ * Qual monitor capturar quando tela cheia e pedida.
+ *
+ * `getCursorScreenPoint()` e a melhor aproximacao de "onde o usuario esta
+ * olhando agora" que o Electron oferece sem depender de foco de janela —
+ * foco, com o painel aberto, seria o proprio overlay, o mesmo problema que
+ * motivou `currentWindowId()` em vez de "janela em foco" logo acima.
+ */
+function targetDisplay(): Electron.Display {
+  return screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
+}
+
+/**
+ * Fotografa o monitor inteiro — excecao deliberada a "so a janela ativa",
+ * ver o comentario no topo do arquivo. So deve ser chamada sob pedido
+ * explicito do agente (`ver_tela` com `tela_cheia:true`), nunca sozinha.
+ */
+export async function captureFullScreen(): Promise<CapturedImage | null> {
+  try {
+    const display = targetDisplay()
+    const sources = await desktopCapturer.getSources({
+      types: ['screen'],
+      thumbnailSize: THUMB
+    })
+    if (sources.length === 0) return null
+
+    // Casa pelo display_id do monitor sob o cursor; com um monitor so, ou se
+    // o id nao bater por algum motivo, cai no primeiro em vez de falhar.
+    const source = sources.find((s) => s.display_id === String(display.id)) ?? sources[0]!
+    if (source.thumbnail.isEmpty()) return null
+
+    let image = source.thumbnail
+    const { width } = image.getSize()
+    if (width > MAX_WIDTH) {
+      image = image.resize({ width: MAX_WIDTH })
+    }
+
+    return {
+      base64: image.toJPEG(JPEG_QUALITY).toString('base64'),
+      mediaType: 'image/jpeg',
+      windowTitle: `tela cheia (monitor ${display.id})`
+    }
+  } catch (err) {
+    console.warn('Nao foi possivel capturar a tela cheia:', err)
+    return null
+  }
 }
 
 export async function captureActiveWindow(): Promise<CapturedImage | null> {

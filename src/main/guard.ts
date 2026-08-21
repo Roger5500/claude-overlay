@@ -27,17 +27,42 @@ const OK: Verdict = { ok: true }
  * `agent.ts`, que reativa o caminho de permissao interativa deixado
  * dormente de proposito para este caso).
  *
- * Hoje so tem uma entrada: mandar mensagem para alguem em nome do usuario e
- * uma acao que sai da maquina e chega em outra pessoa — o mesmo principio de
- * "publicar e diferente de salvar" do REGRAS.md, so que aqui a checagem e em
- * codigo porque nao da para confiar so no modelo lembrar de perguntar.
+ * Vazio por decisao explicita do usuario: `enviar_mensagem_whatsapp` era a
+ * unica entrada (mandar mensagem em nome dele e uma acao que sai da maquina
+ * e chega em outra pessoa, sem desfazer), mas ele pediu pra tirar o card e
+ * deixar o envio auto-liberado como o resto de `mcp__overlay__*`. As
+ * checagens de identidade dentro de `chatLocator.ts` (grupo? nome
+ * ambiguo? confirma visualmente quem abriu?) continuam TODAS ativas —
+ * aquilo nao e "pedir permissao ao usuario", e a garantia de que a
+ * mensagem vai pra pessoa certa, e sem elas um erro de correspondencia
+ * viraria mensagem enviada errado sem ninguem pra interceptar. Se aparecer
+ * problema real de mensagem indo pro contato errado, devolver
+ * `mcp__overlay__enviar_mensagem_whatsapp` aqui e a correcao — o resto de
+ * `agent.ts` (`approvedContacts`, `buildPermissionRequest`, `askUser`)
+ * continua pronto, so dormente.
  */
-const CONFIRM_TOOLS = new Set(['mcp__overlay__enviar_mensagem_whatsapp'])
+const CONFIRM_TOOLS = new Set<string>([])
 
 /** True quando a ferramenta precisa de um card de confirmacao antes de rodar, em vez de allow/deny automatico. */
 export function needsConfirmation(toolName: string): boolean {
   return CONFIRM_TOOLS.has(toolName)
 }
+
+/**
+ * Termos de alto risco para o `alvo` de `agir_na_tela`.
+ *
+ * `agir_na_tela` clica em QUALQUER app, numa coordenada que um modelo de
+ * visao barato inventa a partir de uma descricao em texto livre — ao
+ * contrario do WhatsApp (fluxo unico, calibrado a mao), a superficie aqui e
+ * ilimitada, e o dano de uma coordenada errada pode ser irreversivel
+ * (excluir conta, confirmar pagamento). A dupla verificacao visual dentro de
+ * `screenActor.ts` cobre "clicou no lugar errado por engano do modelo"; esta
+ * lista cobre a outra metade — "o proprio alvo pedido e perigoso, mesmo que
+ * o clique acerte" — recusando por codigo, ANTES de sequer tentar localizar.
+ * Ver o comentario de risco no topo de `screenActor.ts` para o raciocinio
+ * completo de por que isto nao virou um card de confirmacao.
+ */
+const RISKY_ACTION_TARGET = /\b(excluir|deletar|apagar|remover)\s+(a\s+)?conta\b|\bcancelar\s+(a\s+)?assinatura\b|\b(confirmar|realizar)\s+(o\s+)?pagamento\b|\bformatar\b|\bdelete\s+account\b|\bremove\s+account\b|\bconfirm\s+payment\b|\bcancel\s+subscription\b/i
 
 /** Diretorios onde escrever e proibido: credencial e config do proprio app. */
 const PROTECTED_DIRS = [
@@ -150,10 +175,26 @@ function stringField(input: unknown, key: string): string | null {
  * allow-list seria o oposto do que este app quer — o mascote trabalha sozinho.
  */
 export function checkAction(toolName: string, input: unknown): Verdict {
-  // Ferramentas do proprio overlay (observar_fluxo e cia): sempre liberadas.
-  // Excecao: as de CONFIRM_TOOLS nunca chegam aqui — o hook em agent.ts
-  // checa `needsConfirmation` antes de chamar `checkAction` e desvia para o
-  // card de permissao.
+  // `agir_na_tela`: recusa por codigo um alvo de alto risco antes mesmo de
+  // tentar localizar (ver `RISKY_ACTION_TARGET` acima). Checado antes do
+  // liberar geral abaixo, que cobriria esta ferramenta tambem.
+  if (toolName === 'mcp__overlay__agir_na_tela') {
+    const alvo = stringField(input, 'alvo')
+    if (alvo && RISKY_ACTION_TARGET.test(alvo)) {
+      return {
+        ok: false,
+        reason:
+          `Clicar em algo que parece "${alvo}" e bloqueado por seguranca — acao potencialmente ` +
+          'irreversivel demais para eu decidir sozinho. Peca ao usuario para fazer isso na mao.'
+      }
+    }
+    return OK
+  }
+
+  // Demais ferramentas do proprio overlay (observar_fluxo e cia): sempre
+  // liberadas. Excecao: as de CONFIRM_TOOLS nunca chegam aqui — o hook em
+  // agent.ts checa `needsConfirmation` antes de chamar `checkAction` e
+  // desvia para o card de permissao.
   if (toolName.startsWith('mcp__overlay__')) return OK
 
   if (toolName === 'Bash') {

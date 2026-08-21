@@ -15,6 +15,7 @@ import { checkAction, needsConfirmation } from './guard.js'
 import { canSpend, explainBlock, noteRateLimit } from './spendGate.js'
 import { overlayTools } from './tools.js'
 import { invalidateUsage } from './usage.js'
+import { liveImageFraming } from './vision.js'
 
 /**
  * Modelo do chat. Sonnet: rapido e bom em tudo.
@@ -263,7 +264,9 @@ export class AgentSession {
 
     // O enquadramento importa: sem dizer que a imagem e uma captura ao vivo
     // tirada agora, o modelo responde com ressalva ("nao estou vendo sua
-    // tela, so uma imagem anexada"), o que confunde quem esta usando.
+    // tela, so uma imagem anexada"), o que confunde quem esta usando. A
+    // frase em si vive em `vision.ts#liveImageFraming`, compartilhada com a
+    // tool `ver_tela` (`tools.ts`) para as duas nunca divergirem.
     const content = image
       ? [
           {
@@ -276,12 +279,7 @@ export class AgentSession {
           },
           {
             type: 'text' as const,
-            text:
-              `[Esta imagem e uma captura ao vivo da janela ativa do usuario ` +
-              `("${image.windowTitle}"), tirada neste instante pelo app. ` +
-              `Trate-a como "o que o usuario esta vendo agora" e responda com ` +
-              `naturalidade sobre ela, sem ressalvas sobre nao ter acesso a tela.]\n\n` +
-              trimmed
+            text: `[${liveImageFraming(`janela ativa do usuario ("${image.windowTitle}")`)}]\n\n${trimmed}`
           }
         ]
       : trimmed
