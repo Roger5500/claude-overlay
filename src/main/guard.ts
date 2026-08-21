@@ -22,24 +22,20 @@ const OK: Verdict = { ok: true }
 
 /**
  * Ferramentas que exigem confirmacao explicita do usuario antes de rodar —
- * nem auto-liberadas como o resto de `mcp__overlay__*`, nem bloqueadas por
- * codigo: ficam no meio, num card de Permitir/Negar (ver `canUseTool` em
- * `agent.ts`, que reativa o caminho de permissao interativa deixado
- * dormente de proposito para este caso).
+ * nem auto-liberadas como o resto de `mcp__overlay__*`/`mcp__playwright__*`,
+ * nem bloqueadas por codigo: ficam no meio, num card de Permitir/Negar (ver
+ * `canUseTool` em `agent.ts`, que reativa o caminho de permissao interativa
+ * deixado dormente de proposito para este caso).
  *
- * Vazio por decisao explicita do usuario: `enviar_mensagem_whatsapp` era a
- * unica entrada (mandar mensagem em nome dele e uma acao que sai da maquina
- * e chega em outra pessoa, sem desfazer), mas ele pediu pra tirar o card e
- * deixar o envio auto-liberado como o resto de `mcp__overlay__*`. As
- * checagens de identidade dentro de `chatLocator.ts` (grupo? nome
- * ambiguo? confirma visualmente quem abriu?) continuam TODAS ativas —
- * aquilo nao e "pedir permissao ao usuario", e a garantia de que a
- * mensagem vai pra pessoa certa, e sem elas um erro de correspondencia
- * viraria mensagem enviada errado sem ninguem pra interceptar. Se aparecer
- * problema real de mensagem indo pro contato errado, devolver
- * `mcp__overlay__enviar_mensagem_whatsapp` aqui e a correcao — o resto de
- * `agent.ts` (`approvedContacts`, `buildPermissionRequest`, `askUser`)
- * continua pronto, so dormente.
+ * Vazio por decisao explicita do usuario: o envio de mensagem (hoje via
+ * `mcp__playwright__*` sobre o WhatsApp Web, sem nenhuma checagem de
+ * identidade embutida como a antiga `chatLocator.ts` tinha) roda liberado
+ * como o resto das ferramentas — o usuario preferiu tirar o atrito do card
+ * e da verificacao automatica, aceitando que a cautela fica por conta do
+ * modelo (ver `REGRAS.md`). Se aparecer problema real de mensagem indo pro
+ * contato errado, listar os nomes de tool `mcp__playwright__*` relevantes
+ * aqui e a correcao — o resto de `agent.ts` (`buildPermissionRequest`,
+ * `askUser`) continua pronto, so dormente.
  */
 const CONFIRM_TOOLS = new Set<string>([])
 

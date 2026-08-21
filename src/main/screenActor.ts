@@ -7,29 +7,22 @@ import { withClickThrough } from './window.js'
 import { activateAndClickAtRatio, pressKey, typeLine, wait, DRY_RUN } from './xdo.js'
 
 /**
- * Ver e agir em QUALQUER app, generalizando o padrao de tres fases de
- * `chatLocator.ts` (que so sabe navegar ate um contato do WhatsApp).
+ * Ver e agir em QUALQUER app: localizar por descricao livre, clicar/digitar,
+ * e conferir por uma segunda olhada que o efeito bateu com o esperado.
  *
- * A mesma escolha de risco de `chatLocator.ts` vale aqui, com um agravante:
- * la o alvo e sempre um dos poucos estados conhecidos do WhatsApp Web,
- * calibrados a mao; aqui o alvo e uma descricao livre, e a coordenada de
- * clique e a que um modelo de visao barato INVENTA a partir dela. A resposta
- * continua a mesma — **nunca clicar nem digitar as cegas**: so age depois de
- * o modelo de visao confirmar onde esta o alvo com confianca minima, e so
- * conta como sucesso depois de uma segunda olhada confirmar o efeito.
+ * O alvo aqui e uma descricao livre, e a coordenada de clique e a que um
+ * modelo de visao barato INVENTA a partir dela — por isso a regra e sempre
+ * a mesma: **nunca clicar nem digitar as cegas**. So age depois de o modelo
+ * de visao confirmar onde esta o alvo com confianca minima, e so conta como
+ * sucesso depois de uma segunda olhada confirmar o efeito.
  *
- * O que esta funcao NAO faz: exigir confirmacao humana antes de agir. A
- * unica excecao documentada em codigo para "agir sem perguntar" (ver
- * REGRAS.md) e `enviar_mensagem_whatsapp`, porque aquilo sai da maquina e
- * chega em outra pessoa sem volta. Um clique aqui fica na maquina do
- * proprio usuario e pode, na maioria dos casos, ser desfeito — entao um
- * card em TODO clique seria o mesmo atrito que este app existe para
- * remover, sem o equivalente de "aprovar uma vez, confiar depois" que o
- * WhatsApp tem (memoria por contato; aqui nao ha "por alvo" que faca
- * sentido guardar). A rede de seguranca fica em duas camadas: a dupla
- * verificacao visual abaixo, e uma trava por palavra-chave em `guard.ts`
- * que recusa por codigo (nao por confianca de modelo, que e falivel)
- * qualquer alvo que pareca irreversivel (excluir conta, confirmar
+ * O que esta funcao NAO faz: exigir confirmacao humana antes de agir — um
+ * clique aqui fica na maquina do proprio usuario e pode, na maioria dos
+ * casos, ser desfeito, entao um card em TODO clique seria o mesmo atrito
+ * que este app existe para remover. A rede de seguranca fica em duas
+ * camadas: a dupla verificacao visual abaixo, e uma trava por palavra-chave
+ * em `guard.ts` que recusa por codigo (nao por confianca de modelo, que e
+ * falivel) qualquer alvo que pareca irreversivel (excluir conta, confirmar
  * pagamento, etc.) antes mesmo de tentar localizar. Se o uso real mostrar
  * cliques errados com dano de verdade, promover esta tool para
  * `CONFIRM_TOOLS` e mudanca de uma linha em `guard.ts` — a fiacao ja existe.

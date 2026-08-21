@@ -1,6 +1,5 @@
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
-import { sendWhatsAppMessage } from './chatSender.js'
 import { getFlowLog, getUnderstanding, isFocusing, readChatNow, startFocus, stopFocus } from './observer.js'
 import { actOnScreen } from './screenActor.js'
 import { canSpend } from './spendGate.js'
@@ -50,12 +49,13 @@ export const overlayTools = createSdkMcpServer({
     'hora, mesmo sem nenhum aviso espontaneo ter aparecido, e mesmo com o observador ' +
     'desligado; NAO use `observar_fluxo` nem `ver_tela` para isso (aquele e para acompanhar ' +
     'um fluxo que vai acontecer, e `ver_tela` nao sabe ler conversa estruturada, so mostrar ' +
-    'a imagem). Para responder alguem, use ' +
-    '`enviar_mensagem_whatsapp`: ela abre a conversa do contato sozinha se precisar (por nome, ou ' +
-    'por numero de telefone se a busca por nome nao achar ninguem), confere por visao que abriu a ' +
-    'pessoa certa, e manda direto — sem card, entao o texto de `mensagem` tem que ser exatamente ' +
-    'o combinado. GRUPOS estao fora do escopo deste app: nunca sao lidos nem respondidos, ' +
-    'nem quando o usuario pede explicitamente. Use `agir_na_tela` quando o usuario pedir para ' +
+    'a imagem). Para responder alguem em WhatsApp Web (ou qualquer outra pagina), use as ' +
+    'ferramentas `mcp__playwright__*` sobre a aba ja aberta no Chromium com CDP ligado ' +
+    '(subido por `scripts/whatsapp-cdp.sh`) — navegue, ache o campo certo, clique e digite. ' +
+    'Nao ha mais checagem automatica de grupo nem confirmacao de identidade por visao: siga ' +
+    'as regras de REGRAS.md com cuidado, confira voce mesmo (por snapshot da pagina) que a ' +
+    'conversa certa esta aberta antes de digitar, e nao mande para grupo por conta propria. ' +
+    'Use `agir_na_tela` quando o usuario pedir para ' +
     'voce clicar em algo ou preencher algo na tela dele, em QUALQUER app (nao so WhatsApp) — ' +
     'descreva o alvo o mais especifico possivel; ela mesma olha a tela antes de agir e recusa ' +
     'clicar se nao achar o alvo com confianca.',
@@ -183,32 +183,6 @@ export const overlayTools = createSdkMcpServer({
             `"${chat.lastMessage ?? '(não consegui ler o conteúdo)'}"` +
             (chat.awaitingReply ? ' — parece esperar resposta.' : ' — não parece esperar resposta agora.')
         )
-      }
-    ),
-    tool(
-      'enviar_mensagem_whatsapp',
-      'Manda uma mensagem de texto para um contato no WhatsApp Web, em nome do usuario — direto, sem pedir ' +
-        'confirmacao (o texto de `mensagem` tem que ser exatamente o combinado, porque nao ha mais nenhuma tela ' +
-        'mostrando antes de sair). Se a conversa com esse contato ainda nao estiver aberta, a propria ferramenta ' +
-        'procura pelo nome e abre — conferindo por uma olhada na tela que abriu a pessoa certa antes de digitar ' +
-        'qualquer coisa. O WhatsApp Web precisa estar aberto na janela ativa. Nunca manda para GRUPO: se o nome ' +
-        'corresponder a um grupo, a ferramenta recusa. Se o nome for ambiguo (varios contatos parecidos) ou a ' +
-        'busca nao achar ninguem, ela recusa e devolve o que encontrou, para voce perguntar ao usuario qual e o ' +
-        'certo — se ele responder com um numero de telefone (com DDD), chame a ferramenta de novo passando o ' +
-        'numero em `contato` no lugar do nome: ela pula a busca e abre a conversa direto por esse numero. Sempre ' +
-        'devolve uma explicacao do que aconteceu, inclusive quando nao envia.',
-      {
-        contato: z
-          .string()
-          .describe(
-            'Nome do contato (uma pessoa, nunca um grupo) como aparece no WhatsApp do usuario, OU um numero de ' +
-              'telefone com DDD (majoritariamente digitos) quando a busca por nome nao achou o contato'
-          ),
-        mensagem: z.string().min(1).describe('Texto exato da mensagem a enviar')
-      },
-      async ({ contato, mensagem }) => {
-        const result = await sendWhatsAppMessage(contato, mensagem)
-        return text(result.detail)
       }
     ),
     tool(

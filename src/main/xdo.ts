@@ -4,21 +4,20 @@ import { execFile } from 'node:child_process'
  * Camada fina sobre o `xdotool` — a unica forma de agir na tela (clicar,
  * digitar) que este app tem no X11.
  *
- * Extraido de `chatSender.ts` quando `chatLocator.ts` passou a precisar das
- * mesmas primitivas (clicar, digitar, ler geometria da janela): duplicar
- * isso nos dois arquivos deixaria dois lugares para corrigir a cada bug de
- * automacao. `watcher.ts` continua com o proprio `execFile` porque so LE
- * (titulo da janela) e tem tratamento de ENOENT/`available` proprio, com
- * outra politica de falha.
+ * Usado hoje por `screenActor.ts` (a tool generica `agir_na_tela`).
+ * `watcher.ts` continua com o proprio `execFile` porque so LE (titulo da
+ * janela) e tem tratamento de ENOENT/`available` proprio, com outra
+ * politica de falha.
  *
- * **Modo dry-run**: com `OVERLAY_WHATSAPP_DRY_RUN=1`, nenhuma acao de
+ * **Modo dry-run**: com `OVERLAY_SCREEN_DRY_RUN=1`, nenhuma acao de
  * mouse/teclado acontece de verdade — cada uma so aparece no console com as
- * coordenadas/texto que teria usado. E o que permite exercitar toda a logica
- * de decisao (achou o contato? e grupo? ambiguo?) contra uma tela real sem
- * nenhum risco de mandar mensagem para alguem por engano.
+ * coordenadas/texto que teria usado. E o que permite exercitar a logica de
+ * decisao de `agir_na_tela` (achou o alvo com confianca? o efeito bateu com
+ * o esperado?) contra uma tela real sem nenhum risco de clicar em algo
+ * indevido.
  */
 
-export const DRY_RUN = process.env['OVERLAY_WHATSAPP_DRY_RUN'] === '1'
+export const DRY_RUN = process.env['OVERLAY_SCREEN_DRY_RUN'] === '1'
 
 export interface WindowGeometry {
   x: number
@@ -53,12 +52,6 @@ async function xdoAct(args: string[], describe: string): Promise<XdoResult> {
   return xdo(args)
 }
 
-/** `xdotool` esta instalado? Uma leitura barata, usada como pre-condicao. */
-export async function isXdotoolAvailable(): Promise<boolean> {
-  const result = await xdo(['getactivewindow'])
-  return !result.missing
-}
-
 /**
  * Geometria de UMA janela especifica, pelo ID X11.
  *
@@ -69,8 +62,8 @@ export async function isXdotoolAvailable(): Promise<boolean> {
  *
  * Recebe o ID em vez de usar "a janela ativa" de proposito. Quando o usuario
  * esta digitando no painel, a janela ativa E o overlay — calcular a
- * coordenada como fracao DELE, e nao da janela do WhatsApp, foi uma das duas
- * causas de o envio falhar em silencio (ver o comentario em `chatSender.ts`).
+ * coordenada como fracao DELE, e nao da janela alvo, ja foi causa real de um
+ * clique falhar em silencio.
  */
 export async function windowGeometry(windowId: string): Promise<WindowGeometry | null> {
   const geo = await xdo(['getwindowgeometry', '--shell', windowId])
@@ -126,7 +119,7 @@ export async function pressKey(key: string, describe = `tecla ${key}`): Promise<
   return result.ok
 }
 
-/** Digita uma unica linha (sem quebras). Para texto multi-linha use `typeMultiline`. */
+/** Digita uma unica linha (sem quebras). */
 export async function typeLine(text: string): Promise<boolean> {
   if (text.length === 0) return true
   const result = await xdoAct(
@@ -136,37 +129,7 @@ export async function typeLine(text: string): Promise<boolean> {
   return result.ok
 }
 
-/**
- * Digita `text` tratando quebra de linha como Shift+Return em vez de Return
- * puro.
- *
- * Isto importa por causa da assinatura multi-linha do mascote
- * (`MASCOT_SIGNATURE`): no WhatsApp Web — como na maioria dos apps de chat —
- * Return sozinho ENVIA a mensagem, e so Shift+Return insere quebra de linha
- * dentro da mesma mensagem. Se a string fosse passada inteira para `xdotool
- * type` (que nao interpreta `\n` como tecla de forma confiavel entre
- * versoes), a mensagem sairia cortada no meio.
- */
-export async function typeMultiline(text: string): Promise<boolean> {
-  const lines = text.split('\n')
-  for (let i = 0; i < lines.length; i++) {
-    if (!(await typeLine(lines[i]!))) return false
-    if (i < lines.length - 1) {
-      if (!(await pressKey('shift+Return', 'quebra de linha (shift+Return)'))) return false
-    }
-  }
-  return true
-}
-
-/** Espera `ms`. Existe para os pontos em que a UI do WhatsApp Web precisa renderizar antes da proxima captura. */
+/** Espera `ms`. Existe para os pontos em que a tela precisa renderizar antes da proxima captura. */
 export function wait(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-/**
- * Pequena variacao aleatoria (`base` +/- ate `jitter`), para os intervalos
- * entre acoes nao ficarem com cadencia identica de robo.
- */
-export function jittered(base: number, jitter: number): number {
-  return base + Math.floor(Math.random() * jitter)
 }

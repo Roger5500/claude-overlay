@@ -3,15 +3,14 @@ import { askVisionOnce, parseJsonReply } from './haikuGlance.js'
 
 /**
  * "Onde esta X nesta captura?" — a metade de localizacao do padrao de
- * `screenActor.ts#actOnScreen`, extraida para `chatLocator.ts` poder
- * reusar o MESMO jeito de achar um elemento por descricao, em vez de um
- * segundo lugar com coordenada fixa "no chute".
+ * `screenActor.ts#actOnScreen`.
  *
- * Foi exatamente uma coordenada fixa (`SEARCH_ICON_X_RATIO`/`Y_RATIO`, em
- * `chatLocator.ts`) que causou uma falha real: numa janela de navegador com
- * barra de favoritos, o clique caia fora da caixa de busca do WhatsApp Web,
- * e a busca nunca era digitada. Localizar por visao, a cada chamada, se
- * adapta ao layout de verdade em vez de assumir um.
+ * Extraida como funcao a parte de proposito: uma coordenada fixa "no
+ * chute" (`xRatio`/`yRatio` fixos, sem olhar a tela primeiro) ja causou uma
+ * falha real no antigo fluxo de WhatsApp por visao — numa janela de
+ * navegador com barra de favoritos, o clique caia fora do alvo esperado.
+ * Localizar por visao, a cada chamada, se adapta ao layout de verdade em
+ * vez de assumir um.
  */
 
 const DEFAULT_MIN_CONFIDENCE = 0.7

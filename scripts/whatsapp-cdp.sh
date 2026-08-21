@@ -2,12 +2,13 @@
 #
 # Abre o WhatsApp Web num Chromium com a porta de depuracao (CDP) ligada.
 #
-# Por que isto existe: o caminho rapido e preciso de responder no WhatsApp
-# (ver src/main/cdp.ts / whatsappDom.ts) fala com o DOM da pagina via Chrome
-# DevTools Protocol, e isso so funciona se o Chromium foi iniciado com
-# --remote-debugging-port. O Chromium so ativa esse recurso NO ARRANQUE — nao
-# da' para ligar depois num que ja esta aberto. Este script sobe um do jeito
-# certo.
+# Por que isto existe: o mascote responde no WhatsApp Web atraves do MCP do
+# Playwright (`mcp__playwright__*`, ver `--cdp-endpoint` em src/main/agent.ts),
+# que fala com a pagina via Chrome DevTools Protocol — e isso so funciona se
+# o Chromium foi iniciado com --remote-debugging-port. O Chromium so ativa
+# esse recurso NO ARRANQUE — nao da' para ligar depois num que ja esta
+# aberto. Rode este script (em vez do atalho normal do Chromium) sempre que
+# quiser que o mascote consiga agir no WhatsApp Web.
 #
 # A sua sessao do WhatsApp NAO se perde: ela vive no perfil do Chromium
 # (~/.config/chromium/Default), que este script reaproveita. Sem QR code de

@@ -173,8 +173,8 @@ export function registerAgentIpc(): AgentSession {
       ? `[Contexto: ha uma mensagem no ${chatContext.app}` +
         `${chatContext.contact ? ` de ${chatContext.contact}` : ''} que parece esperar resposta: ` +
         `"${chatContext.lastMessage ?? '(nao consegui ler o conteudo)'}". Leve isso em conta se fizer ` +
-        `sentido para o que ele pedir agora — e se ele pedir para responder ou avisar, use a ferramenta ` +
-        `enviar_mensagem_whatsapp.]\n\n${text}`
+        `sentido para o que ele pedir agora — e se ele pedir para responder ou avisar, use as ` +
+        `ferramentas de navegador disponiveis.]\n\n${text}`
       : text
 
     session!.send(textForModel, image ?? undefined, text)
