@@ -100,6 +100,57 @@ async function isLoggedOut(page: CdpSession): Promise<boolean> {
   return result === true
 }
 
+/** A pagina esta num estado FINAL (carregada de verdade), seja logada ou na tela de QR. */
+function pageSettledExpression(): string {
+  return `
+    (() => {
+      const hasSearch = !!document.querySelector('${SEARCH_SELECTOR}');
+      const bodyText = (document.body.innerText || '').slice(0, 400).toLowerCase();
+      const looksLikeLogin = /c[oó]digo do qr|escaneie|entrar no whatsapp|vincular/.test(bodyText);
+      return JSON.stringify(hasSearch || looksLikeLogin);
+    })()
+  `
+}
+
+/** Espera entre checagens de "a pagina ja carregou?". */
+const APP_READY_POLL_MS = 400
+/**
+ * Teto de espera pelo carregamento inicial do WhatsApp Web — bem mais longo
+ * que o de busca (`SEARCH_MAX_WAIT_MS`): isto cobre o splash "Sincronizando
+ * mensagens"/spinner que aparece ao abrir o Chrome do zero ou navegar pra
+ * `web.whatsapp.com` pela primeira vez na sessao, que pode legitimamente
+ * levar alguns segundos (mais ainda com a maquina sob carga).
+ */
+const APP_READY_MAX_WAIT_MS = 20_000
+
+/**
+ * Espera a pagina sair do carregamento inicial antes de mexer em qualquer
+ * coisa.
+ *
+ * Sem isto, `ensureCdpChromium()` considera o WhatsApp "disponivel" assim
+ * que existe uma ABA com a URL certa (`isCdpAvailable()` em `cdp.ts`) — o
+ * que acontece quase na hora, bem antes da SPA terminar de montar a
+ * interface. O resto do fluxo (`isLoggedOut`, `readOpenChat`,
+ * `searchContact`) entao rodava contra uma pagina ainda em spinner: nem
+ * caixa de busca, nem texto de QR code, nada — e o app concluia "contato
+ * nao encontrado" quando na verdade a tela nem tinha terminado de carregar.
+ *
+ * "Pronta" aqui e' qualquer estado FINAL que o resto do codigo ja sabe
+ * tratar — caixa de busca no DOM (carregado e logado) OU tela de QR
+ * (carregado e deslogado). So o meio do caminho (splash/spinner) precisa
+ * desta espera; se o teto estourar, segue em frente mesmo assim — o
+ * restante do fluxo trata a falta de resultado normalmente.
+ */
+async function waitForWhatsAppReady(page: CdpSession): Promise<void> {
+  const deadline = Date.now() + APP_READY_MAX_WAIT_MS
+  for (;;) {
+    const settled = await page.evaluate<boolean>(pageSettledExpression())
+    if (settled) return
+    if (Date.now() >= deadline) return
+    await new Promise((r) => setTimeout(r, APP_READY_POLL_MS))
+  }
+}
+
 /**
  * Digita `nome` na busca e devolve as conversas encontradas (com o ponto
  * exato de clique de cada uma, vindo do DOM).
@@ -246,6 +297,12 @@ export interface OpenContactResult {
  */
 export async function openContactViaDom(contato: string): Promise<OpenContactResult> {
   const outcome = await withWhatsAppPage<OpenContactResult>(async (page) => {
+    // Antes de tudo: a pagina pode ter acabado de navegar/subir (Chrome novo,
+    // ou aba recem-aberta) e ainda estar no splash de carregamento — nem
+    // caixa de busca nem tela de QR existem nesse meio-tempo. Sem esperar
+    // isso passar, todo o resto do fluxo roda contra uma pagina vazia.
+    await waitForWhatsAppReady(page)
+
     if (await isLoggedOut(page)) {
       return {
         status: 'logged-out',
