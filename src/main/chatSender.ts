@@ -1,6 +1,6 @@
 import { withSignature } from '../shared/signature.js'
 import { locateAndOpenContact } from './chatLocator.js'
-import { ensureCdpChromium, isCdpAvailable } from './cdp.js'
+import { activateWhatsAppTab, ensureCdpChromium, isCdpAvailable } from './cdp.js'
 import { askVisionOnce, parseJsonReply } from './haikuGlance.js'
 import { captureActiveWindow } from './vision.js'
 import { currentWindowId } from './watcher.js'
@@ -307,6 +307,12 @@ async function sendViaCdp(contato: string, mensagem: string): Promise<SendResult
   lastSendCompletedAt = Date.now()
 
   if (result.sent) {
+    // Pedido do usuario: a janela certa pula pra frente a cada envio, prova
+    // visual de qual Chrome foi de fato usado (existem duas janelas de
+    // "Google Chrome" possiveis — a do dia a dia e a dedicada da automacao,
+    // ver cdp.ts). Fire-and-forget: nunca deve atrasar nem falhar o envio,
+    // que ja terminou com sucesso.
+    void activateWhatsAppTab()
     return { sent: true, detail: `Mensagem enviada para ${confirmedName} no WhatsApp: "${finalMessage}"` }
   }
   // Envio via DOM falhou na confirmacao. Nao caimos pro fallback aqui: o

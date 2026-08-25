@@ -1,6 +1,7 @@
 import { app, Menu, nativeImage, Tray } from 'electron'
 import { mascotShapeRects } from '../shared/mascot.js'
 import { syncAutostart } from './autostart.js'
+import { activateWhatsAppTab, ensureCdpChromium } from './cdp.js'
 import { isPaused, setPaused } from './creature.js'
 import { setObserving } from './observer.js'
 import { isWaylandSession } from './session.js'
@@ -97,6 +98,20 @@ function buildMenu(): Electron.Menu {
       : []),
     { label: 'Abrir/fechar painel', click: () => togglePanel() },
     { label: 'Mostrar/ocultar mascote', click: () => toggleVisibility() },
+    {
+      // Atalho unico para SEMPRE abrir/achar a janela certa (o perfil
+      // dedicado da automacao) em vez do Chrome do dia a dia (clicar no
+      // Dock abriria o perfil padrao, que o CDP nunca enxerga — ver
+      // cdp.ts). Reaproveita ensureCdpChromium(): reabre a aba se a janela
+      // ja esta de pe, ou sobe do zero se nao ha nada.
+      label: 'Abrir WhatsApp (automação)',
+      click: () => {
+        void ensureCdpChromium().then((r) => {
+          if (r.ok) void activateWhatsAppTab()
+          else console.warn('[tray] Nao foi possivel abrir o WhatsApp da automacao:', r.detail)
+        })
+      }
+    },
     { type: 'separator' },
     // O consumo do plano sem precisar abrir o painel. `enabled: false` porque
     // e estado, nao acao — mesmo papel dos checkbox abaixo. So mostra o que ja

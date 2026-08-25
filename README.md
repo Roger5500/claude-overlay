@@ -142,10 +142,18 @@ seu Chrome do dia a dia):
 `~/Library/Application Support/claude-overlay/chrome-cdp-profile`. Na
 **primeira vez** isso significa escanear o QR code do WhatsApp de novo — esse
 perfil começa vazio. Da segunda vez em diante a sessão fica salva ali, como
-qualquer perfil normal do Chrome, sem pedir QR code de novo. Se você já tinha
-outro Chrome aberto com o perfil padrão enquanto testava isso, feche-o antes
-— ele não tem porta de debug e não serve para a automação, mas pode confundir
-na hora de conferir qual instância está de pé.
+qualquer perfil normal do Chrome, sem pedir QR code de novo.
+
+**Importante:** por ser um perfil separado, ele é uma janela de "Google
+Chrome" **independente** da sua — as duas aparecem iguais no Dock, mas o CDP
+só enxerga a dedicada. Se você mantiver o WhatsApp Web aberto no seu Chrome
+do dia a dia, o assistente nunca vai reaproveitar aquela aba: ele vai abrir a
+janela dedicada por conta própria, e você acaba com duas janelas de Chrome.
+Para evitar isso, use sempre o item **"Abrir WhatsApp (automação)"** da
+bandeja — ele reaproveita a janela dedicada se ela já existir, ou abre do
+zero se não existir, sempre a mesma — em vez do ícone do Chrome no Dock (que
+abre o seu perfil padrão). A cada mensagem enviada, essa janela também pula
+para frente sozinha, como confirmação visual de qual Chrome foi usado.
 
 ## Iniciar junto com o sistema
 

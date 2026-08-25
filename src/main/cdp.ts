@@ -278,7 +278,7 @@ async function isPortReachable(): Promise<boolean> {
  * primeira subida — so que aqui a janela ja esta de pe, entao repetir o
  * lancamento do processo nao faria nada (Chromium e' instancia unica: o
  * `exec` do script so repassaria a URL e morreria, exatamente como
- * documentado em `hasUnmanagedChromiumRunning`).
+ * documentado em `unmanagedChromiumPids`).
  */
 async function openWhatsAppTab(): Promise<boolean> {
   try {
@@ -286,6 +286,35 @@ async function openWhatsAppTab(): Promise<boolean> {
       `http://${CDP_HOST}:${CDP_PORT}/json/new?${encodeURIComponent('https://web.whatsapp.com')}`,
       { method: 'PUT', signal: AbortSignal.timeout(LIST_TIMEOUT_MS) }
     )
+    return res.ok
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Foca a aba do WhatsApp e levanta a janela que a contem — mesmo havendo
+ * duas janelas de "Google Chrome" na tela (a do dia a dia do usuario e a
+ * dedicada da automacao), o endpoint `/json/activate/<id>` age pelo
+ * `targetId`, nunca pelo nome do app, entao nao ha ambiguidade sobre qual
+ * janela vem pra frente.
+ *
+ * Chamada depois de todo envio bem sucedido (ver `chatSender.ts`) e pelo
+ * atalho "Abrir WhatsApp" da bandeja — pedido explicito do usuario: prova
+ * visual, a cada mensagem, de qual janela foi realmente usada.
+ */
+export async function activateWhatsAppTab(): Promise<boolean> {
+  let target: CdpTarget | null
+  try {
+    target = await findWhatsAppTarget()
+  } catch {
+    return false
+  }
+  if (!target) return false
+  try {
+    const res = await fetch(`http://${CDP_HOST}:${CDP_PORT}/json/activate/${target.id}`, {
+      signal: AbortSignal.timeout(LIST_TIMEOUT_MS)
+    })
     return res.ok
   } catch {
     return false
@@ -372,8 +401,13 @@ function cdpProfileDir(): string {
  * Filtra os processos auxiliares (`--type=...`: GPU, renderer, zygote) e o
  * crashpad, que sempre acompanham o processo principal e não devem contar
  * como "tem um Chromium de pe".
+ *
+ * Devolve os PIDs (nao so `boolean`): como o filtro ja garante que e o
+ * NOSSO perfil dedicado — nunca o Chrome do dia a dia do usuario — e seguro
+ * `doEnsure()` derrubar esses processos e relancar sozinho, em vez de pedir
+ * para o usuario fechar na mao.
  */
-async function hasUnmanagedChromiumRunning(): Promise<boolean> {
+async function unmanagedChromiumPids(): Promise<number[]> {
   try {
     // A flag que faz o `pgrep` imprimir a linha de comando inteira (e nao so
     // o PID nu) MUDA de plataforma: `-a` no Linux (procps), mas no macOS
@@ -387,11 +421,14 @@ async function hasUnmanagedChromiumRunning(): Promise<boolean> {
     // simplesmente nao acharia o processo la.
     const { stdout } = await execFileAsync('pgrep', [`${listFlag}fi`, 'chromium|chrome'])
     const profileFlag = `--user-data-dir=${cdpProfileDir()}`
-    return stdout.split('\n').some((line) => {
+    const pids: number[] = []
+    for (const line of stdout.split('\n')) {
       const trimmed = line.trim()
-      if (!trimmed) return false
+      if (!trimmed) continue
       // Formato do pgrep -a/-l: "<pid> <cmd> <args...>". Tira o pid, olha o cmd.
-      const cmd = trimmed.slice(trimmed.indexOf(' ') + 1)
+      const spaceIdx = trimmed.indexOf(' ')
+      const pid = Number(trimmed.slice(0, spaceIdx))
+      const cmd = trimmed.slice(spaceIdx + 1)
       // Isola o caminho do binario dos argumentos cortando na primeira flag
       // (" --..."), em vez de splitar por espaco: no macOS o proprio caminho
       // do app tem espaco ("Google Chrome.app/Contents/MacOS/Google Chrome"),
@@ -399,8 +436,8 @@ async function hasUnmanagedChromiumRunning(): Promise<boolean> {
       const flagIndex = cmd.indexOf(' --')
       const binaryPath = (flagIndex === -1 ? cmd : cmd.slice(0, flagIndex)).trim()
       const basename = binaryPath.split('/').pop() ?? ''
-      if (!CHROMIUM_BINARY_NAMES.has(basename.toLowerCase())) return false
-      if (!cmd.includes(profileFlag)) return false
+      if (!CHROMIUM_BINARY_NAMES.has(basename.toLowerCase())) continue
+      if (!cmd.includes(profileFlag)) continue
       // A checagem que da nome a funcao: SEM a porta de debug. Sem isto, o
       // processo principal do NOSSO proprio Chrome dedicado (que claramente
       // TEM `--remote-debugging-port=`, so falhou em `isCdpAvailable()` por
@@ -408,30 +445,33 @@ async function hasUnmanagedChromiumRunning(): Promise<boolean> {
       // tambem, e a funcao dizia "sem porta" bem na cara de um processo com
       // a porta ligada. Esse caso tem tratamento proprio, antes de chegar
       // aqui — ver `isPortReachable`/`openWhatsAppTab` em `doEnsure`.
-      if (/--remote-debugging-port=/.test(cmd)) return false
-      return !/--type=|crashpad_handler/.test(cmd)
-    })
+      if (/--remote-debugging-port=/.test(cmd)) continue
+      if (/--type=|crashpad_handler/.test(cmd)) continue
+      if (Number.isFinite(pid)) pids.push(pid)
+    }
+    return pids
   } catch {
     // pgrep sai com codigo != 0 quando nao acha nada — e' o caso comum
     // ("nenhum Chromium rodando"), nao um erro a tratar.
-    return false
+    return []
   }
 }
 
 /** Evita duas chamadas simultaneas disparando o script duas vezes — a segunda so espera a primeira. */
 let launching: Promise<EnsureCdpResult> | null = null
 
+/** Prazo dado ao processo antigo para sair depois do SIGTERM antes de relancar. */
+const KILL_GRACE_MS = 1_500
+
 /**
  * Garante que ha um Chromium com CDP ativo e a aba do WhatsApp aberta,
  * subindo-o sozinho (via `scripts/whatsapp-cdp.sh`) quando nao ha nenhum.
  *
  * Tres casos, verificados em ordem (do mais barato/menos invasivo ao mais
- * pesado): porta ja de pe mas sem aba → so abre a aba; nada rodando → sobe o
- * processo do zero; processo do NOSSO perfil rodando sem porta → nao ha
- * conserto automatico (a porta so liga no arranque), devolve `ok: false`
- * explicando em vez de fechar a janela do usuario sozinho (isso e' decisao
- * dele, ver a pergunta feita antes de reiniciar o Chromium na sessao que
- * motivou isto).
+ * pesado): porta ja de pe mas sem aba → so abre a aba; processo do NOSSO
+ * perfil rodando sem porta → mata so esse processo (confirmado pelo
+ * `--user-data-dir` exato, nunca o Chrome do dia a dia do usuario) e cai
+ * para o lancamento normal; nada rodando → sobe o processo do zero.
  */
 export async function ensureCdpChromium(): Promise<EnsureCdpResult> {
   if (await isCdpAvailable()) return { ok: true, detail: '' }
@@ -465,14 +505,20 @@ async function doEnsure(): Promise<EnsureCdpResult> {
     }
   }
 
-  if (await hasUnmanagedChromiumRunning()) {
-    return {
-      ok: false,
-      detail:
-        'Ja ha uma janela da automacao de WhatsApp aberta (perfil dedicado), mas sem a porta de ' +
-        'depuracao ligada — ela so liga no arranque, e essa janela nao subiu do jeito certo. Feche-a ' +
-        'e peca de novo para eu religar sozinho, ou rode manualmente: ./scripts/whatsapp-cdp.sh'
+  const stalePids = await unmanagedChromiumPids()
+  if (stalePids.length > 0) {
+    // Confirmado pelo `--user-data-dir` exato em unmanagedChromiumPids(): e o
+    // NOSSO perfil dedicado, nunca o Chrome do dia a dia do usuario. Seguro
+    // derrubar e relancar sozinho — a porta so liga no arranque, entao nao
+    // ha outro jeito de consertar isso sem reiniciar o processo mesmo.
+    for (const pid of stalePids) {
+      try {
+        process.kill(pid, 'SIGTERM')
+      } catch {
+        // Processo pode ja ter saido sozinho entre a checagem e aqui.
+      }
     }
+    await new Promise((resolve) => setTimeout(resolve, KILL_GRACE_MS))
   }
 
   const scriptPath = launchScriptPath()
