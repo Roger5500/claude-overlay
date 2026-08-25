@@ -38,8 +38,18 @@ import { namesLikelyMatch } from '../shared/textMatch.js'
  * viva (ver `cdp.ts#findWhatsAppTarget`).
  */
 
-/** Depois de digitar na busca, o WhatsApp leva um instante para filtrar a lista. */
-const SEARCH_SETTLE_MS = 1_500
+/**
+ * Depois de digitar na busca, o WhatsApp leva um instante para filtrar a
+ * lista — mas "um instante" varia com a carga da maquina (render de uma SPA
+ * pesada disputando CPU/memoria com o resto). Em vez de uma unica espera fixa
+ * e ler so uma vez (que gerava falso "nao encontrei" sob maquina carregada:
+ * zero linhas lidas cedo demais, sem segunda chance), faz polling: confere a
+ * cada `SEARCH_POLL_INTERVAL_MS` e para assim que aparecer QUALQUER linha,
+ * ate o teto de `SEARCH_MAX_WAIT_MS`. So paga o teto inteiro no caso
+ * genuinamente sem resultado — o caminho feliz (achou) nao fica mais lento.
+ */
+const SEARCH_POLL_INTERVAL_MS = 300
+const SEARCH_MAX_WAIT_MS = 4_500
 /** Depois de clicar numa conversa, o painel da direita leva um instante para trocar. */
 const OPEN_CHAT_SETTLE_MS = 1_200
 /** Depois de mandar, a mensagem leva um instante para aparecer na lista. */
@@ -105,8 +115,18 @@ async function searchContact(page: CdpSession, nome: string): Promise<ChatRow[]>
     (() => { const el = document.querySelector('${SEARCH_SELECTOR}'); if (el) el.focus(); return JSON.stringify(!!el); })()
   `)
   await page.type(nome)
-  await new Promise((r) => setTimeout(r, SEARCH_SETTLE_MS))
 
+  const deadline = Date.now() + SEARCH_MAX_WAIT_MS
+  let rows: ChatRow[] = []
+  for (;;) {
+    await new Promise((r) => setTimeout(r, SEARCH_POLL_INTERVAL_MS))
+    rows = await readVisibleRows(page)
+    if (rows.length > 0 || Date.now() >= deadline) break
+  }
+  return rows
+}
+
+async function readVisibleRows(page: CdpSession): Promise<ChatRow[]> {
   const rows = await page.evaluate<ChatRow[]>(`
     (() => {
       const out = [];
