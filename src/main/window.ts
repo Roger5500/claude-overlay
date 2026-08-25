@@ -378,13 +378,18 @@ export function createOverlayWindow(): BrowserWindow {
     applyShape()
   })
 
+  // Janela sem moldura e sem devtools: erros do renderer sao invisiveis tanto
+  // em dev quanto no build de producao (autostart roda so o build). Espelha
+  // o console do renderer no log do processo main nos dois casos.
+  win.webContents.on('console-message', (e) => {
+    console.log(`[renderer:${e.level}] ${e.message} (${e.sourceId}:${e.lineNumber})`)
+  })
+  win.webContents.on('did-fail-load', (_e, errorCode, errorDescription) => {
+    console.log(`[renderer] falha ao carregar: ${errorCode} ${errorDescription}`)
+  })
+
   const devUrl = process.env['ELECTRON_RENDERER_URL']
   if (devUrl) {
-    // Em dev, erros do renderer sao invisiveis (janela sem moldura, sem
-    // devtools): espelha o console do renderer no log do processo main.
-    win.webContents.on('console-message', (e) => {
-      console.log(`[renderer:${e.level}] ${e.message} (${e.sourceId}:${e.lineNumber})`)
-    })
     // OVERLAY_MOOD forca uma expressao do mascote (ver renderer/devMood.ts):
     // so em dev, para inspecionar estados dificeis de provocar.
     const mood = process.env['OVERLAY_MOOD']

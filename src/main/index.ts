@@ -119,7 +119,15 @@ function pollAway(): void {
 
 // X11: transparencia depende de compositor.
 app.commandLine.appendSwitch('enable-transparent-visuals')
-if (!process.env['OVERLAY_GPU']) app.disableHardwareAcceleration()
+// So no Linux: sem compositor, transparencia com GPU as vezes pisca/falha, e
+// desligar a aceleracao contorna isso. No macOS e o oposto — a janela
+// transparente e sem moldura PRECISA de composicao por GPU pra desenhar
+// qualquer coisa; desligada, a janela existe (o SO ve ela, o Accessibility
+// API acha ela) mas fica em branco, sem um pixel visivel. Foi assim que o
+// mascote "sumiu" no macOS: nao travou, so nunca desenhou nada.
+if (process.platform !== 'darwin' && !process.env['OVERLAY_GPU']) {
+  app.disableHardwareAcceleration()
+}
 
 // O app depende de X11 de ponta a ponta (xdotool, recorte de janela via
 // setShape, captura por titulo, posicionamento absoluto) — nada disso tem
