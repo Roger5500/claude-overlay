@@ -140,8 +140,10 @@ export async function typeLine(text: string): Promise<boolean> {
  * Digita `text` tratando quebra de linha como Shift+Return em vez de Return
  * puro.
  *
- * Isto importa por causa da assinatura multi-linha do mascote
- * (`MASCOT_SIGNATURE`): no WhatsApp Web — como na maioria dos apps de chat —
+ * Isto importa por causa de `withSignature` (`shared/signature.ts`): toda
+ * mensagem enviada ganha a "carinha" do mascote numa linha separada, depois
+ * de uma linha em branco — e a propria mensagem do usuario tambem pode ter
+ * quebras de linha. No WhatsApp Web — como na maioria dos apps de chat —
  * Return sozinho ENVIA a mensagem, e so Shift+Return insere quebra de linha
  * dentro da mesma mensagem. Se a string fosse passada inteira para `xdotool
  * type` (que nao interpreta `\n` como tecla de forma confiavel entre

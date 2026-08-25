@@ -143,6 +143,10 @@ if (!app.requestSingleInstanceLock()) {
   app.on('second-instance', () => getWindow()?.show())
 
   void app.whenReady().then(() => {
+    // So barra de menus: ele fica com voce o tempo todo, nao precisa de
+    // icone no Dock nem aparecer no Cmd+Tab.
+    if (process.platform === 'darwin') app.dock?.hide()
+
     initStore()
     registerWindowIpc()
     registerAgentIpc()

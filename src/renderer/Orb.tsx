@@ -85,6 +85,20 @@ export default function Orb({
     void window.overlay.dragEnd()
   }
 
+  /**
+   * So tem efeito no macOS (ver `setHoverSolid` em main/window.ts): avisa o
+   * main que o ponteiro esta sobre o mascote, para o clique parar de
+   * atravessar a janela. Nas outras plataformas o main ignora a chamada —
+   * elas recortam a janela por `setShape`, que nao depende de hover.
+   */
+  function handlePointerEnter(): void {
+    void window.overlay.setHoverSolid(true)
+  }
+
+  function handlePointerLeave(): void {
+    void window.overlay.setHoverSolid(false)
+  }
+
   return (
     <button
       className="orb"
@@ -100,6 +114,8 @@ export default function Orb({
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
       onLostPointerCapture={handlePointerCancel}
+      onPointerEnter={handlePointerEnter}
+      onPointerLeave={handlePointerLeave}
       title="Claude Overlay"
       aria-label="Abrir painel do Claude"
     >

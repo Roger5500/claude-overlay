@@ -153,7 +153,18 @@ function defaultAnchor(): Point {
  */
 function applyShape(): void {
   if (!win || win.isDestroyed()) return
-  if (process.env['OVERLAY_NO_CLICKTHROUGH']) return
+  if (process.env['OVERLAY_NO_CLICKTHROUGH']) {
+    // No macOS nao ha recorte para "desligar" (nunca usamos setShape) — o
+    // que existe e o modo ignora-mouse abaixo; desligar a var de ambiente
+    // significa nunca ignorar, ou seja, a janela sempre solida.
+    if (process.platform === 'darwin') win.setIgnoreMouseEvents(false)
+    return
+  }
+
+  if (process.platform === 'darwin') {
+    applyMacClickThrough()
+    return
+  }
 
   if (layout === 'panel') {
     const { width, height } = layoutSize('panel')
@@ -186,6 +197,44 @@ function applyShape(): void {
 }
 
 /**
+ * Equivalente macOS do recorte de clique acima — `win.setShape()` so existe
+ * no Windows/Linux, entao o macOS usa `setIgnoreMouseEvents` no lugar.
+ *
+ * Com o painel aberto ele ocupa quase a janela inteira, entao fica sempre
+ * solido, sem depender de hover. Nos outros layouts (so o orb, ou orb +
+ * balao) a janela ignora clique por padrao — atravessa para a janela de
+ * tras — e so volta a responder quando o renderer avisa, via
+ * `setHoverSolid`, que o ponteiro esta sobre uma forma visivel (ver
+ * `onPointerEnter`/`onPointerLeave` em `Orb.tsx`/`SpeechBubble.tsx`/
+ * `ThoughtBubble.tsx`). `{ forward: true }` mantem `mousemove`/
+ * `mouseenter`/`mouseleave` chegando ao renderer mesmo ignorando — sem isso
+ * o hover nunca dispararia e a janela ficaria travada em "atravessa"
+ * para sempre.
+ */
+function applyMacClickThrough(): void {
+  if (!win || win.isDestroyed()) return
+  if (layout === 'panel') {
+    win.setIgnoreMouseEvents(false)
+    return
+  }
+  win.setIgnoreMouseEvents(true, { forward: true })
+}
+
+/**
+ * Chamado pelo renderer (via IPC) quando o ponteiro entra ou sai de uma
+ * forma visivel — a metade macOS do recorte de clique. Sem efeito nas outras
+ * plataformas (elas usam `setShape`, que nao depende de hover) e sem efeito
+ * com o painel aberto (ja fica sempre solido em `applyMacClickThrough`).
+ */
+export function setHoverSolid(solid: boolean): void {
+  if (!win || win.isDestroyed()) return
+  if (process.platform !== 'darwin') return
+  if (process.env['OVERLAY_NO_CLICKTHROUGH']) return
+  if (layout === 'panel') return
+  win.setIgnoreMouseEvents(!solid, { forward: true })
+}
+
+/**
  * Roda `action` com a janela do overlay temporariamente invisivel ao mouse,
  * restaurando o recorte normal ao terminar (mesmo se `action` lancar).
  *
@@ -205,6 +254,10 @@ function applyShape(): void {
  */
 export async function withClickThrough<T>(action: () => Promise<T>): Promise<T> {
   if (!win || win.isDestroyed() || process.env['OVERLAY_NO_CLICKTHROUGH']) return action()
+  // So existe para a automacao por xdotool (X11) engolir o proprio clique —
+  // caminho que nunca roda no macOS (sem xdotool, `chatSender.ts` recusa
+  // antes de chegar aqui). Nada a fazer no `setShape`, que e Windows/Linux.
+  if (process.platform === 'darwin') return action()
   win.setShape([])
   try {
     // O recorte vazio precisa chegar ao servidor X antes do clique; sem esta

@@ -28,6 +28,14 @@ export const Channels = {
   dragStart: 'window:drag-start',
   dragMove: 'window:drag-move',
   dragEnd: 'window:drag-end',
+  /**
+   * So tem efeito no macOS. Sem `win.setShape()` (so Windows/Linux), o
+   * recorte de clique de `window.ts` usa `setIgnoreMouseEvents` no lugar: a
+   * janela ignora clique por padrao (atravessa), e o renderer avisa por aqui
+   * quando o ponteiro esta sobre uma forma visivel (orb, balao) para ela
+   * voltar a responder. Ver `applyShape`/`setHoverSolid` em `main/window.ts`.
+   */
+  setHoverSolid: 'window:set-hover-solid',
   quit: 'app:quit',
 
   dismissSpeech: 'creature:dismiss-speech',
@@ -334,6 +342,8 @@ export interface OverlayApi {
   dragMove(dx: number, dy: number): Promise<void>
   /** Encerra o arraste e devolve o controle ao motor de movimento. */
   dragEnd(): Promise<void>
+  /** So tem efeito no macOS — ver o comentario em `Channels.setHoverSolid`. */
+  setHoverSolid(solid: boolean): Promise<void>
   quit(): Promise<void>
   /** Fecha o balao de fala antes da hora. */
   dismissSpeech(): Promise<void>

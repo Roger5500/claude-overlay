@@ -1,8 +1,10 @@
 # Claude Overlay
 
-Companheiro flutuante do Claude para Linux/X11: um orb sempre visível que
-abre um painel de chat, com o Claude agindo de verdade na máquina (rodar
-comandos, ler/editar arquivos) via `@anthropic-ai/claude-agent-sdk`.
+Companheiro flutuante do Claude: um orb sempre visível que abre um painel de
+chat, com o Claude agindo de verdade na máquina (rodar comandos, ler/editar
+arquivos) via `@anthropic-ai/claude-agent-sdk`. Construído e validado
+primeiro em Linux/X11 (ver a seção "Ubuntu" abaixo); a seção "macOS" cobre o
+que foi portado para lá depois.
 
 Fase 1 (MVP). Sem captura de tela — só o que você digitar ou colar.
 
@@ -57,10 +59,119 @@ abaixo só foi testado no xfwm4 do Kali):
 | `setAlwaysOnTop(true, 'screen-saver')` — Mutter é historicamente mais restritivo que xfwm4 | Mascote fica atrás de outras janelas ou do painel superior | Nenhuma pronta; a validar |
 | `setShape()` para o recorte de click-through | Clique não atravessa como esperado, ou hitbox errada | `OVERLAY_NO_CLICKTHROUGH=1 npm start` desliga o recorte — a janela volta a ser retangular, cliques na área transparente ao redor deixam de atravessar, mas a hitbox do mascote volta a ser confiável |
 
+## macOS
+
+Portado a partir da versão Linux/X11 (validado em macOS 26, Apple Silicon).
+Todo o resto deste README (rodar, expressões, permissões do agente, gasto)
+vale igual — esta seção cobre só o que muda por plataforma.
+
+**Instalar:**
+
+- Node.js — este projeto não usa a versão do sistema. Via
+  [nvm](https://github.com/nvm-sh/nvm): `nvm install --lts && nvm use --lts`.
+- `npm install` roda igual ao Linux; o `postinstall` baixa o Electron certo
+  para `darwin-arm64`/`darwin-x64` sozinho.
+- Google Chrome (ou Chromium), só se for usar a automação de WhatsApp — ver
+  abaixo.
+
+**Duas permissões do macOS, concedidas manualmente em Ajustes do Sistema →
+Privacidade e Segurança → Gravação de Tela** (não dá para conceder por
+terminal):
+
+- Ao **Electron** do app — sem ela, `desktopCapturer` ("ver a tela", seção
+  abaixo) captura em branco.
+- Ao binário `node_modules/get-windows/main` — sem ela, a percepção da janela
+  ativa ([watcherMac.ts](src/main/watcherMac.ts)) falha em toda tentativa e
+  fica desligada (mesmo efeito de rodar Linux sem `xdotool`: o app continua,
+  só perde a percepção). O binário roda de novo a cada 20s; concedendo a
+  permissão, a próxima tentativa já funciona, sem precisar reiniciar o app.
+
+**O que foi portado (peça por peça, cada uma com a mesma interface que já
+existia no Linux, então nada que consome essas peças precisou mudar):**
+
+- **Percepção da janela ativa** — [watcherLinux.ts](src/main/watcherLinux.ts)
+  (`xdotool`) virou dois módulos: ele mesmo, intocado, e
+  [watcherMac.ts](src/main/watcherMac.ts), novo, usando o pacote
+  [`get-windows`](https://www.npmjs.com/package/get-windows) (sucessor do
+  `active-win`). [watcher.ts](src/main/watcher.ts) é hoje só um despachante
+  por `process.platform`. O `id` que o `get-windows` devolve no macOS é o
+  mesmo `CGWindowID` que o `desktopCapturer` do Electron usa nas suas fontes
+  (`window:<id>:0`) — por isso [vision.ts](src/main/vision.ts), que já
+  preferia casar por ID, não precisou de nenhuma mudança.
+- **Recorte de clique (click-through)** — `win.setShape()` é só
+  Windows/Linux. No macOS, [window.ts](src/main/window.ts) usa
+  `win.setIgnoreMouseEvents(true, { forward: true })` como padrão (clique
+  atravessa) e o renderer avisa por IPC (`setHoverSolid`, ver
+  [Orb.tsx](src/renderer/Orb.tsx)/[SpeechBubble.tsx](src/renderer/SpeechBubble.tsx)/
+  [ThoughtBubble.tsx](src/renderer/ThoughtBubble.tsx)) quando o ponteiro está
+  sobre uma forma visível, para ela voltar a responder a clique. Com o painel
+  aberto fica sempre sólido (ele ocupa quase a janela toda, não vale a pena
+  depender de hover). `OVERLAY_NO_CLICKTHROUGH=1` desliga isso igual ao
+  Linux — a janela fica sempre sólida.
+- **Iniciar com o sistema** — usa um LaunchAgent do `launchd` (ver a seção
+  seguinte), não `app.setLoginItemSettings()`: essa API do Electron só
+  funciona de verdade em build empacotado/assinado, e este projeto roda
+  direto de `node_modules/`.
+- **Ícone só na barra de menus** — `app.dock?.hide()` esconde o ícone do
+  Dock e do Cmd+Tab; o mascote continua acessível pela bandeja.
+
+**Limitação conhecida, não portada:** a automação de WhatsApp por coordenada
+(fallback quando o CDP não está disponível, em
+[chatSender.ts](src/main/chatSender.ts)/[chatLocator.ts](src/main/chatLocator.ts))
+continua exigindo `xdotool` e não roda no macOS — sem ele, essas ferramentas
+recusam com uma mensagem explicando o motivo, sem travar o resto do app. Isso
+raramente importa: o caminho **preferido** de WhatsApp
+([cdp.ts](src/main/cdp.ts)/[whatsappDom.ts](src/main/whatsappDom.ts)) fala só
+`fetch`/`WebSocket` com o Chrome via Chrome DevTools Protocol e é
+inteiramente multiplataforma — é o que realmente roda quase sempre, tanto no
+Linux quanto no macOS.
+
+### WhatsApp no macOS: perfil dedicado do Chrome
+
+Versões recentes do Chrome/Chromium **recusam** `--remote-debugging-port` no
+perfil padrão do sistema ("DevTools remote debugging requires a non-default
+data directory") — descoberto rodando
+[scripts/whatsapp-cdp.sh](scripts/whatsapp-cdp.sh) pela primeira vez neste
+Mac. Não é bug de plataforma, é postura de segurança do próprio Chrome: um
+Chrome com CDP aberto dá controle total sobre qualquer sessão logada nele, e
+por isso a Google passou a exigir um perfil separado — não existe flag para
+usar o perfil padrão mesmo assim.
+
+O script lida com isso sozinho, com um perfil **dedicado** do app (nunca o
+seu Chrome do dia a dia):
+`~/Library/Application Support/claude-overlay/chrome-cdp-profile`. Na
+**primeira vez** isso significa escanear o QR code do WhatsApp de novo — esse
+perfil começa vazio. Da segunda vez em diante a sessão fica salva ali, como
+qualquer perfil normal do Chrome, sem pedir QR code de novo. Se você já tinha
+outro Chrome aberto com o perfil padrão enquanto testava isso, feche-o antes
+— ele não tem porta de debug e não serve para a automação, mas pode confundir
+na hora de conferir qual instância está de pé.
+
 ## Iniciar junto com o sistema
 
-Ligue/desligue pela bandeja, em **"Iniciar com o sistema"**. Ligado, o app
-escreve dois arquivos ([autostart.ts](src/main/autostart.ts)):
+Ligado por padrão (`autostart: true`), e dá para ligar/desligar pela bandeja,
+em **"Iniciar com o sistema"** ([autostart.ts](src/main/autostart.ts)).
+
+No **macOS**, ligado, o app escreve um LaunchAgent em
+`~/Library/LaunchAgents/com.claudeoverlay.autostart.plist`, apontando direto
+para o binário do Electron que já existe em `node_modules/` — nada de
+empacotar ou assinar. `RunAtLoad` sobe o app no login; `KeepAlive` (com
+`SuccessfulExit: false`) relança sozinho se o processo cair por erro, mas não
+quando a saída é limpa (sair pela bandeja não reabre o app). A cada
+inicialização o `.plist` é reescrito e recarregado (`launchctl bootout` +
+`bootstrap`), então mudanças de caminho (projeto mudou de pasta,
+`node_modules` foi reinstalado) se corrigem sozinhas. Desligar remove o
+`.plist` e descarrega do `launchd`.
+
+> Por que não `app.setLoginItemSettings()`? Essa API do Electron resolveria
+> isso sem arquivo nenhum, mas só funciona de verdade em build
+> empacotado/assinado — em `npm run dev`/`npm start` ela falha calada, sem
+> aviso nenhum no console. Como este projeto não empacota nem assina (seria
+> certificado de desenvolvedor Apple + notarização), o LaunchAgent resolve do
+> mesmo jeito que o Linux resolve: sem depender do app estar "pronto" da
+> forma que o macOS espera.
+
+No Linux, ligado, o app escreve dois arquivos:
 
 - `~/.config/autostart/claude-overlay.desktop` — o autostart do padrão XDG,
   lido por XFCE, GNOME e KDE;
@@ -73,14 +184,12 @@ simples e a lógica de shell fica onde citação é normal. O lançador espera 5
 (sem compositor de pé, a janela transparente sai preta) e limpa
 `ELECTRON_RUN_AS_NODE` antes de subir.
 
-`app.setLoginItemSettings()` não serve: no Electron 43 ela é
-`@platform darwin,win32` e não faz nada no Linux.
-
-**Atenção:** o autostart roda a versão **construída** (`out/`), não o servidor
-de dev. Depois de mexer no código, rode `npm run build`, senão o próximo login
-sobe a versão antiga. E como o caminho do projeto fica gravado no lançador,
-mover a pasta quebra o autostart — abra o app uma vez de dentro da pasta nova
-e ele se reescreve sozinho.
+**Atenção (Linux e macOS):** o autostart roda a versão **construída** (`out/`),
+não o servidor de dev. Depois de mexer no código, rode `npm run build`, senão
+o próximo login sobe a versão antiga. E como o caminho do projeto fica
+gravado no lançador (Linux) ou no `.plist` (macOS), mover a pasta quebra o
+autostart — abra o app uma vez de dentro da pasta nova e ele se reescreve
+sozinho.
 
 ## Quanto ainda dá para usar
 
@@ -581,6 +690,10 @@ src/
   de empacotar, o lançador deve apontar para o binário instalado em vez do
   `node_modules` do projeto).
   Ao empacotar, conferir se o motor nativo do SDK precisa de `asarUnpack`.
-- **Fase 4**: Windows/macOS.
+- **Fase 4**: macOS já rodando (ver a seção "macOS"); falta empacotar
+  (`.app`/`.dmg`, autostart assinado) e Windows continua sem nenhuma
+  implementação — o fallback por coordenada de WhatsApp (xdotool) também
+  segue Linux-only, sem prioridade enquanto o caminho CDP cobrir a maioria
+  dos casos.
 - Captura de tela **automática/contínua**: continua fora. O que existe é
   captura sob pedido, no envio de mensagem (seção "Ver a tela").

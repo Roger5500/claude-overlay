@@ -14,9 +14,21 @@
  * `chatSender.ts`, importa-lo de `agent.ts` arrastaria junto
  * `chatLocator` -> `vision`/`window` -> `electron`, quebrando a propriedade
  * documentada de `agent.ts` de rodar num script Node puro, sem janela.
+ *
+ * **De proposito, uma UNICA linha.** A primeira versao tentava desenhar a
+ * silhueta inteira do mascote em "pixel art" de 3 linhas com caracteres de
+ * bloco por quadrante (▛ ▜ ▘ ▝) — o que so alinha certo em fonte monoespaçada.
+ * WhatsApp (como a maioria dos apps de chat) renderiza texto em fonte
+ * proporcional, entao as colunas nunca batiam: cada linha desalinhava da
+ * anterior e a "carinha" saia com esse aspecto quebrado, tipo garranchado.
+ * Uma linha so nao tem coluna nenhuma para desalinhar. Os dois blocos (■)
+ * ecoam a cara canonica do mascote (`idle` em `EYES`, mascot.ts: "dois
+ * blocos pretos"); os meios-blocos (▐ ▌) emolduram, lembrando o corpo largo e
+ * achatado dele. `■` e `▐`/`▌` tambem sao bem mais suportados entre fontes do
+ * que os caracteres de quadrante usados antes.
  */
 
-export const MASCOT_SIGNATURE = '▐▛███▜▌\n ▜█████▛▘\n  ▘▘ ▝▝'
+export const MASCOT_SIGNATURE = '▐■  ■▌'
 
 export function withSignature(message: string): string {
   return `${message}\n\n${MASCOT_SIGNATURE}`

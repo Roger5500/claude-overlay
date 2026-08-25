@@ -23,7 +23,7 @@ import { matchShortcut } from './pythonRouter.js'
 import { getHistory, getSeeScreen, setHistory, setSeeScreenPref } from './store.js'
 import { onUsageChanged, readUsage } from './usage.js'
 import { captureActiveWindow } from './vision.js'
-import { dragEnd, dragMove, dragStart, getWindow, setPanelOpen } from './window.js'
+import { dragEnd, dragMove, dragStart, getWindow, setHoverSolid, setPanelOpen } from './window.js'
 
 let session: AgentSession | null = null
 
@@ -53,6 +53,7 @@ export function registerWindowIpc(): void {
   ipcMain.handle(Channels.dragStart, () => dragStart())
   ipcMain.handle(Channels.dragMove, (_e, dx: number, dy: number) => dragMove(dx, dy))
   ipcMain.handle(Channels.dragEnd, () => dragEnd())
+  ipcMain.handle(Channels.setHoverSolid, (_e, solid: boolean) => setHoverSolid(solid))
   ipcMain.handle(Channels.dismissSpeech, () => stopSpeaking())
   ipcMain.handle(Channels.quit, () => app.quit())
 }

@@ -32,7 +32,17 @@ export default function SpeechBubble({ utterance, corner, onDismiss, onAnswer }:
   }
 
   return (
-    <div className="bubble" data-side={side} data-vside={vside} data-asking={asking}>
+    <div
+      className="bubble"
+      data-side={side}
+      data-vside={vside}
+      data-asking={asking}
+      // So tem efeito no macOS (ver `setHoverSolid` em main/window.ts): sem
+      // isso o balao ficaria atravessavel igual a moldura transparente ao
+      // redor dele.
+      onPointerEnter={() => void window.overlay.setHoverSolid(true)}
+      onPointerLeave={() => void window.overlay.setHoverSolid(false)}
+    >
       <div className="bubble-body">
         <span className="bubble-text">{utterance.text}</span>
         {utterance.question && <span className="bubble-question">{utterance.question}</span>}

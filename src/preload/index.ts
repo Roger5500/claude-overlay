@@ -29,6 +29,7 @@ const api: OverlayApi = {
   dragStart: () => ipcRenderer.invoke(Channels.dragStart),
   dragMove: (dx, dy) => ipcRenderer.invoke(Channels.dragMove, dx, dy),
   dragEnd: () => ipcRenderer.invoke(Channels.dragEnd),
+  setHoverSolid: (solid) => ipcRenderer.invoke(Channels.setHoverSolid, solid),
   dismissSpeech: () => ipcRenderer.invoke(Channels.dismissSpeech),
   answerSpeech: (contextId, answer) =>
     ipcRenderer.invoke(Channels.answerSpeech, contextId, answer),

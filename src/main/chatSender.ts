@@ -174,10 +174,13 @@ async function doSend(contato: string, mensagem: string): Promise<SendResult> {
   // sozinho antes de desistir (ver cdp.ts) — o usuario nao deveria precisar
   // lembrar de rodar o script toda vez que reinicia a maquina.
   let cdpReady = await isCdpAvailable()
+  /** Motivo de `ensureCdpChromium()` ter falhado, para explicar de verdade se o fallback abaixo tambem falhar. */
+  let cdpFailureDetail = ''
   if (!cdpReady) {
     const ensured = await ensureCdpChromium()
     cdpReady = ensured.ok
     if (!cdpReady) {
+      cdpFailureDetail = ensured.detail
       console.warn('[chatSender] CDP indisponivel, caindo para o caminho por visao:', ensured.detail)
     }
   }
@@ -189,12 +192,19 @@ async function doSend(contato: string, mensagem: string): Promise<SendResult> {
   }
 
   if (!(await isXdotoolAvailable())) {
-    return {
-      sent: false,
-      detail:
-        'O xdotool nao esta instalado nesta maquina, e sem ele eu nao consigo digitar em outra janela. ' +
-        'Instale com: sudo apt install xdotool'
-    }
+    // O fallback por coordenada (dependencia deste `if`) e' Linux-only —
+    // no macOS/Windows `xdotool` nunca vai existir, entao sugerir instalar
+    // seria conselho inutil. O que interessa mostrar ali e' o motivo de
+    // verdade: por que o caminho preferido (CDP) nao funcionou.
+    const detail =
+      process.platform === 'linux'
+        ? 'O xdotool nao esta instalado nesta maquina, e sem ele eu nao consigo digitar em outra janela. ' +
+          'Instale com: sudo apt install xdotool' +
+          (cdpFailureDetail ? ` (a automacao via Chrome tambem falhou: ${cdpFailureDetail})` : '')
+        : cdpFailureDetail ||
+          'Nao consegui abrir o WhatsApp via automacao do Chrome, e o caminho alternativo por xdotool ' +
+            'so existe no Linux.'
+    return { sent: false, detail }
   }
 
   const finalMessage = withSignature(mensagem)

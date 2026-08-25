@@ -30,7 +30,12 @@ export interface StoreSchema {
   paused: boolean
   /** Ele anda, mas nao comenta nada. */
   quiet: boolean
-  /** Sobe junto com a sessao (ver main/autostart.ts). */
+  /**
+   * Sobe junto com a sessao (ver main/autostart.ts).
+   *
+   * Padrao `true`: e o pedido do usuario, ele quer o mascote sempre junto,
+   * ligado no login sem precisar mexer em nada.
+   */
   autostart: boolean
   /** Mensagens do painel levam uma captura da janela ativa (ver main/vision.ts). */
   seeScreen: boolean
@@ -51,7 +56,7 @@ const defaults: StoreSchema = {
   model: null,
   paused: false,
   quiet: false,
-  autostart: false,
+  autostart: true,
   seeScreen: true,
   observing: false,
   spendDecision: null

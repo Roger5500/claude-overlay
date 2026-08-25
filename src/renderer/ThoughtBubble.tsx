@@ -25,7 +25,13 @@ export default function ThoughtBubble({ corner }: Props): React.JSX.Element {
   const side = corner.endsWith('right') ? 'right' : 'left'
 
   return (
-    <div className="thought" data-side={side}>
+    <div
+      className="thought"
+      data-side={side}
+      // So tem efeito no macOS — ver o mesmo comentario em SpeechBubble.tsx.
+      onPointerEnter={() => void window.overlay.setHoverSolid(true)}
+      onPointerLeave={() => void window.overlay.setHoverSolid(false)}
+    >
       <span className="thought-coin" aria-hidden="true">
         <svg viewBox="0 0 24 24" className="thought-coin-face">
           <circle cx="12" cy="12" r="10" className="coin-body" />
