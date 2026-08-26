@@ -4,3 +4,6 @@ dist/
 .probe/
 *.log
 *.tsbuildinfo
+
+# Credencial real do Trello desta instalacao — ver trello.secrets.example.ts
+src/main/trello.secrets.ts

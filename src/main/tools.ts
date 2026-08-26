@@ -2,6 +2,7 @@ import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
 import { sendWhatsAppMessage } from './chatSender.js'
 import { getFlowLog, getUnderstanding, isFocusing, readChatNow, startFocus, stopFocus } from './observer.js'
+import { criarTarefaTrello } from './trello.js'
 
 /**
  * Ferramentas que o proprio Claude chama durante a conversa.
@@ -46,7 +47,9 @@ export const overlayTools = createSdkMcpServer({
     '`enviar_mensagem_whatsapp`: ela abre a conversa do contato sozinha se precisar, confere ' +
     'por visao que abriu a pessoa certa, e pede confirmacao do usuario na primeira mensagem ' +
     'para cada contato. GRUPOS estao fora do escopo deste app: nunca sao lidos nem respondidos, ' +
-    'nem quando o usuario pede explicitamente.',
+    'nem quando o usuario pede explicitamente. Use `criar_tarefa_trello` sempre que o usuario pedir ' +
+    'para anotar, criar ou registrar uma tarefa no Trello — roda direto, sem pedir confirmacao ' +
+    '(criar card e reversivel, diferente de mandar mensagem).',
   tools: [
     tool(
       'observar_fluxo',
@@ -155,6 +158,36 @@ export const overlayTools = createSdkMcpServer({
       },
       async ({ contato, mensagem }) => {
         const result = await sendWhatsAppMessage(contato, mensagem)
+        return text(result.detail)
+      }
+    ),
+    tool(
+      'criar_tarefa_trello',
+      'Cria uma tarefa (card) no board do Trello do usuario, em segundo plano, sem pedir confirmacao — ' +
+        'diferente do WhatsApp, um card criado e reversivel (da pra apagar depois). Use sempre que o ' +
+        'usuario pedir para anotar, criar ou registrar uma tarefa no Trello. Pode anexar arquivo local ' +
+        '(pelo caminho no disco) e/ou um link. Se ele nao disser a lista, cai na lista padrao do board; ' +
+        'se ele disser um nome que nao bate com nenhuma lista, a ferramenta devolve as listas existentes ' +
+        'para voce perguntar.',
+      {
+        titulo: z.string().min(1).describe('Titulo da tarefa/card'),
+        descricao: z.string().optional().describe('Descricao opcional do card'),
+        lista: z
+          .string()
+          .optional()
+          .describe('Nome da lista do board onde criar o card. Omitido, usa a lista padrao.'),
+        anexos: z
+          .array(
+            z.object({
+              caminho: z.string().optional().describe('Caminho absoluto de um arquivo local para anexar'),
+              link: z.string().optional().describe('URL para anexar como link no card')
+            })
+          )
+          .optional()
+          .describe('Arquivos locais e/ou links para anexar ao card')
+      },
+      async ({ titulo, descricao, lista, anexos }) => {
+        const result = await criarTarefaTrello({ titulo, descricao, lista, anexos })
         return text(result.detail)
       }
     )

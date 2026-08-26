@@ -122,7 +122,8 @@ function checkWritePath(path: string): Verdict {
   return OK
 }
 
-function checkReadPath(path: string): Verdict {
+/** Exportado tambem para quem le arquivo fora do fluxo do Read (ex.: anexo do `trello.ts`). */
+export function checkReadPath(path: string): Verdict {
   const target = realPath(path)
   const home = homedir()
   // Chave privada nao: o que e lido entra na conversa e sai da maquina.
